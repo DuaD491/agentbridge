@@ -1,0 +1,2919 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { WorkspaceSnapshot } from '../src/drivers/gitSnapshot.js';
+import {
+  AgentBridgeOrchestrator,
+  type ICodexDriver,
+  type IHeliumDriver,
+} from '../src/orchestrator/stateMachine.js';
+import { ChatSessionStore } from '../src/sessions/chatSessionStore.js';
+import { TelemetryStore } from '../src/telemetry/store.js';
+import type {
+  AstraTurnOutput,
+  DiscoveredModel,
+  SolVerdictOutput,
+} from '../src/types.js';
+import {
+  classifyQuotaError,
+  QuotaExhaustedError,
+} from '../src/usage/quotaError.js';
+import {
+  ActiveUsageManager,
+  DEFAULT_USAGE_THRESHOLDS,
+} from '../src/usage/usageManager.js';
+
+interface FakeTimerEntry {
+  id: number;
+  fireAt: number;
+  fn: () => void;
+  cleared: boolean;
+}
+
+class DeterministicClock {
+  public nowMs: number;
+  private nextId = 1;
+  public timers: FakeTimerEntry[] = [];
+
+  constructor(startMs = Date.parse('2026-12-20T18:00:00.000Z')) {
+    this.nowMs = startMs;
+  }
+
+  public now = (): number => this.nowMs;
+
+  public setTimer = (fn: () => void, ms: number): ReturnType<typeof setTimeout> => {
+    const entry: FakeTimerEntry = {
+      id: this.nextId++,
+      fireAt: this.nowMs + ms,
+      fn,
+      cleared: false,
+    };
+    this.timers.push(entry);
+    return entry as unknown as ReturnType<typeof setTimeout>;
+  };
+
+  public clearTimer = (handle: ReturnType<typeof setTimeout>): void => {
+    const entry = handle as unknown as FakeTimerEntry;
+    if (entry) entry.cleared = true;
+  };
+
+  public activeTimers(): FakeTimerEntry[] {
+    return this.timers.filter((t) => !t.cleared);
+  }
+
+  public async advanceBy(ms: number): Promise<void> {
+    this.nowMs += ms;
+    const due = this.timers
+      .filter((t) => !t.cleared && t.fireAt <= this.nowMs)
+      .sort((a, b) => a.fireAt - b.fireAt);
+    for (const t of due) {
+      t.cleared = true;
+      t.fn();
+    }
+    // Wait for async telemetry/store microtasks & macrotasks launched by timer callbacks to settle.
+    for (let i = 0; i < 6; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+}
+
+const DISCOVERED_AGY_MODELS: DiscoveredModel[] = [
+  { id: 'gemini-helium-high', displayName: 'Gemini Helium (High)', provider: 'antigravity', isDefault: true },
+  { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+  { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon (Medium)', provider: 'antigravity' },
+  { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'antigravity' },
+  { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'antigravity' },
+];
+
+function makePlanOutput(title = 'Implement feature'): AstraTurnOutput {
+  return {
+    mode: 'delegate_to_helium',
+    chat_response: `Planning ${title}.`,
+    delegation: {
+      task_title: title,
+      helium_instructions: {
+        objective: 'Update src/app.ts safely.',
+        target_files: ['src/app.ts'],
+        invariants_to_preserve: ['Keep public exports'],
+        verification_commands: ['npm test'],
+      },
+      sol_verification: {
+        effort: 'medium',
+        must_verify: ['Correctness'],
+        summary_instructions: 'Summarize changes.',
+      },
+    },
+  };
+}
+
+function makeApproveVerdict(text = 'Approved and verified.'): SolVerdictOutput {
+  return {
+    approved: true,
+    max_gravity: 'none',
+    final_user_response: text,
+    docs_updated: [],
+    optional_low_notes: [],
+    rejection_headline: null,
+    issues: [],
+  };
+}
+
+function makeRejectVerdict(headline = 'Race condition detected'): SolVerdictOutput {
+  return {
+    approved: false,
+    max_gravity: 'high',
+    final_user_response: null,
+    docs_updated: [],
+    optional_low_notes: [],
+    rejection_headline: headline,
+    issues: [
+      {
+        id: 'ISS-1',
+        gravity: 'high',
+        category: 'future_landmine',
+        subcategory: 'concurrency_bug',
+        file: 'src/app.ts',
+        start_line: 10,
+        end_line: 12,
+        why_it_matters: 'Shared state race.',
+        suggested_fix: 'Guard with a lock.',
+      },
+    ],
+  };
+}
+
+test('classifyQuotaError normalizes explicit quota errors and ignores ordinary failures, cancellations, and SUCCESS text', () => {
+  const nowMs = Date.parse('2026-12-20T18:00:00.000Z');
+
+  // Codex RPC 429 with retryAfterSeconds
+  const codexRpc = classifyQuotaError({
+    message: 'Too many requests',
+    code: -32029,
+    data: { retryAfterSeconds: 180 },
+    provider: 'codex',
+    poolId: 'codex',
+    nowMs,
+  });
+  assert.ok(codexRpc);
+  assert.equal(codexRpc.poolId, 'codex');
+  assert.equal(codexRpc.retryAfterMs, 180_000);
+  assert.equal(codexRpc.resetsAtIso, new Date(nowMs + 180_000).toISOString());
+
+  // Antigravity RESOURCE_EXHAUSTED with natural reset duration
+  const agyErr = classifyQuotaError({
+    status: 'RESOURCE_EXHAUSTED',
+    stderr: 'Model quota exhausted. Please try again in 12m 30s.',
+    provider: 'antigravity',
+    poolId: 'antigravity_gemini',
+    nowMs,
+  });
+  assert.ok(agyErr);
+  assert.equal(agyErr.retryAfterMs, (12 * 60 + 30) * 1000);
+
+  // Explicit ISO reset timestamp
+  const resetIso = '2026-12-20T21:00:00.000Z';
+  const isoErr = classifyQuotaError({
+    message: `Usage limit reached. Resets at ${resetIso}`,
+    provider: 'codex',
+    poolId: 'codex',
+    nowMs,
+  });
+  assert.ok(isoErr);
+  assert.equal(isoErr.resetsAtIso, resetIso);
+
+  // Ordinary failures must NOT be classified as quota exhaustion
+  assert.equal(
+    classifyQuotaError({
+      message: 'SyntaxError: Unexpected token at line 429',
+      provider: 'codex',
+      poolId: 'codex',
+      nowMs,
+    }),
+    null
+  );
+  assert.equal(
+    classifyQuotaError({
+      message: 'spawn agy ENOENT',
+      stderr: 'Command failed with exit code 1',
+      provider: 'antigravity',
+      poolId: 'antigravity_gemini',
+      nowMs,
+    }),
+    null
+  );
+
+  // Cancellations must NOT be classified as quota exhaustion
+  assert.equal(
+    classifyQuotaError({
+      message: 'Turn cancelled by user: rate limit exceeded test',
+      provider: 'codex',
+      poolId: 'codex',
+      nowMs,
+    }),
+    null
+  );
+
+  // SUCCESS status containing incidental quota discussion must NOT be classified
+  assert.equal(
+    classifyQuotaError({
+      status: 'SUCCESS',
+      message: 'Implemented quota exceeded handler and RESOURCE_EXHAUSTED retry logic.',
+      provider: 'antigravity',
+      poolId: 'antigravity_gemini',
+      nowMs,
+    }),
+    null
+  );
+});
+
+test('ActiveUsageManager excludes exhausted/blocked pools across shared roles, handles stale snapshots, both windows, and emergency tie-breaker', async () => {
+  const clock = new DeterministicClock();
+  let state = {
+    codexAllowed: true,
+    codex5hUsed: 20, // 80% rem
+    codexWkUsed: 20, // 80% rem
+    claude5hRem: 0.9,
+    claudeWkRem: 0.9,
+    gemini5hRem: 0.9,
+    geminiWkRem: 0.9,
+    codex5hReset: Math.floor((clock.nowMs + 3600_000) / 1000),
+    codexWkReset: Math.floor((clock.nowMs + 86_400_000) / 1000),
+    claude5hReset: new Date(clock.nowMs + 1800_000).toISOString(),
+    claudeWkReset: new Date(clock.nowMs + 7 * 86_400_000).toISOString(),
+    gemini5hReset: new Date(clock.nowMs + 1800_000).toISOString(),
+    geminiWkReset: new Date(clock.nowMs + 172_800_000).toISOString(),
+  };
+
+  const mgr = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: state.codexAllowed,
+        planType: 'plus',
+        primaryUsedPct: state.codex5hUsed,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: state.codex5hReset,
+        secondaryUsedPct: state.codexWkUsed,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: state.codexWkReset,
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: state.gemini5hRem, reset_time: state.gemini5hReset },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: state.geminiWkRem, reset_time: state.geminiWkReset },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: state.claude5hRem, reset_time: state.claude5hReset },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: state.claudeWkRem, reset_time: state.claudeWkReset },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  // Stale snapshot still says Claude has 90%, then runtime quota block fires
+  const snap1 = await mgr.getQuotaSnapshot(true);
+  assert.equal(snap1.claude.fiveHour.remainingPct, 90);
+
+  mgr.markPoolBlocked({
+    poolId: 'antigravity_claude',
+    provider: 'antigravity',
+    reason: '429 rate limit exceeded',
+    resetsAtIso: null,
+    retryAfterMs: 60_000,
+  });
+  // Refresh still reports stale 90% -> block MUST remain active!
+  const snap2 = await mgr.getQuotaSnapshot(true);
+  assert.equal(mgr.isPoolConfirmedExhausted('antigravity_claude', snap2, clock.now()), true);
+
+  // Pinned sonnet strategy MUST fail over to Neon when Claude pool is blocked
+  const pinnedFailover = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap2,
+    requestedEffort: 'medium',
+    strategy: 'sonnet',
+    configuredSolModel: 'gpt-6.2-sol',
+    nowMs: clock.now(),
+  });
+  assert.ok(pinnedFailover);
+  assert.equal(pinnedFailover.family, 'neon');
+
+  // Alternative Helium model MUST come from a different non-exhausted pool (cannot pick Claude while blocked!)
+  const noAlt = mgr.findAlternativeHeliumModel({
+    currentModel: 'gemini-helium-high',
+    discoveredModels: DISCOVERED_AGY_MODELS,
+    snapshot: snap2,
+    nowMs: clock.now(),
+  });
+  assert.equal(noAlt, null);
+
+  // Both windows respected: Claude weekly exhausted (1%) even though 5h is 100% -> uses weekly reset time!
+  mgr.clearPoolBlock('antigravity_claude');
+  state.claude5hRem = 1.0;
+  state.claudeWkRem = 0.01;
+  const snap3 = await mgr.getQuotaSnapshot(true);
+  const nextClaude = mgr.getPoolNextEligible('antigravity_claude', snap3, clock.now());
+  assert.equal(nextClaude.resetsAtIso, state.claudeWkReset);
+
+  // Emergency tie-breaker MUST NOT pick exhausted pools, and returns null when all 3 are exhausted
+  state.gemini5hRem = 0.01;
+  state.codexAllowed = false;
+  const snap4 = await mgr.getQuotaSnapshot(true);
+  assert.equal(
+    mgr.selectEligibleReviewerFromSnapshot({
+      snapshot: snap4,
+      requestedEffort: 'high',
+      strategy: 'auto',
+      configuredSolModel: 'gpt-6.2-sol',
+      nowMs: clock.now(),
+    }),
+    null
+  );
+
+  // Unknown reading is NOT confirmed exhausted
+  const unknownMgr = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => {
+        throw new Error('network hiccup');
+      },
+      readAntigravityUsage: async () => {
+        throw new Error('agy unavailable');
+      },
+    },
+    { now: clock.now }
+  );
+  const unknownSnap = await unknownMgr.getQuotaSnapshot(true);
+  assert.equal(unknownSnap.codex.health, 'unknown');
+  assert.equal(unknownMgr.isPoolConfirmedExhausted('codex', unknownSnap, clock.now()), false);
+});
+
+test('Pinned reviewer quota hit fails over across Sonnet -> Neon without rerunning Helium or double-counting reviews', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-rev-failover-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let heliumCalls = 0;
+  const reviewModels: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 30,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      const plan = makePlanOutput('Fix caching');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 10 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      heliumCalls += 1;
+      return {
+        conversationId: 'h-1',
+        status: 'SUCCESS',
+        responseText: 'Fixed caching.',
+        durationSeconds: 1.2,
+        stepsSummary: [],
+      };
+    },
+    async runReview<T>(opts: any) {
+      reviewModels.push(opts.model);
+      if (opts.model.includes('sonnet')) {
+        throw new QuotaExhaustedError({
+          poolId: 'antigravity_claude',
+          provider: 'antigravity',
+          reason: 'Sonnet 429 rate limit exceeded',
+          resetsAtIso: null,
+          retryAfterMs: 120_000,
+        });
+      }
+      const verdict = makeApproveVerdict('Verified by Neon!');
+      return {
+        conversationId: 'rev-neon',
+        rawText: JSON.stringify(verdict),
+        parsed: verdict as T,
+        durationSeconds: 1.0,
+        totalTokens: 100,
+      };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'sonnet', // Pinned!
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+cache()', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Fix caching', tmpDir);
+
+    assert.equal(heliumCalls, 1, 'Helium must NOT rerun on reviewer failover');
+    assert.deepEqual(reviewModels, ['claude-sonnet-5-5-medium', 'gemini-4-neon-medium']);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+
+    const summary = await store.getSummary();
+    assert.equal(summary.totalSolReviews, 1, 'Quota-failed review must NOT double-count');
+    assert.equal(summary.recentSessions[0].sonnetReviews, 0);
+    assert.equal(summary.recentSessions[0].neonReviews, 1);
+
+    const tl = orchestrator.getStateSnapshot().timeline;
+    assert.ok(tl.some((e) => e.role === 'system' && e.markdown.includes('Quota fallback (Reviewer)')));
+    assert.ok(tl.some((e) => e.kind === 'sol_approved' && e.model === 'gemini-4-neon-medium'));
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Helium quota hit preserves original baseline, supplies continuation context, does not verify quota-failed output, and fails over to a different Antigravity pool', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-helium-failover-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  const capturedBaselines: WorkspaceSnapshot[] = [];
+  const heliumCalls: Array<{ model: string; prompt: string; skipPermissions?: boolean; resumeConversationId?: string | null }> = [];
+  const reviewPrompts: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 30,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.5 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      const plan = makePlanOutput('Refactor parser');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 10 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium(opts) {
+      heliumCalls.push({
+        model: opts.model,
+        prompt: opts.prompt,
+        skipPermissions: opts.skipPermissions,
+        resumeConversationId: opts.resumeConversationId,
+      });
+      if (opts.model === 'gemini-helium-high') {
+        return {
+          conversationId: 'h-gemini-partial',
+          status: 'FAILED',
+          responseText: 'QUOTA_PARTIAL_SHOULD_NOT_BE_VERIFIED',
+          durationSeconds: 0.8,
+          stepsSummary: ['edit_file'],
+          quotaExhausted: {
+            poolId: 'antigravity_gemini',
+            provider: 'antigravity',
+            reason: 'Gemini RESOURCE_EXHAUSTED',
+            resetsAtIso: null,
+            retryAfterMs: 120_000,
+          },
+        };
+      }
+      return {
+        conversationId: 'h-sonnet-done',
+        status: 'SUCCESS',
+        responseText: 'Inspected partial changes and completed parser refactor.',
+        durationSeconds: 2.0,
+        stepsSummary: ['edit_file'],
+      };
+    },
+    async runReview<T>(opts: any) {
+      reviewPrompts.push(opts.prompt);
+      const verdict = makeApproveVerdict('Verified complete refactor.');
+      return {
+        conversationId: 'rev-1',
+        rawText: JSON.stringify(verdict),
+        parsed: verdict as T,
+        durationSeconds: 0.5,
+        totalTokens: 100,
+      };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: false, // Ensure permission setting is preserved!
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => {
+        const snap: WorkspaceSnapshot = {
+          cwd,
+          isGitRepo: true,
+          hasHeadCommit: true,
+          fileDigests: new Map([['preexisting.ts', 'abc']]),
+          hadDirtyFiles: true,
+        };
+        capturedBaselines.push(snap);
+        return snap;
+      },
+      captureDelta: async (baseline) => {
+        assert.equal(baseline, capturedBaselines[0], 'Original baseline must be preserved');
+        return {
+          changedFiles: ['src/app.ts'],
+          statusShort: ' M src/app.ts',
+          diffText: '+partial()+rest()',
+          untrackedSnapshots: [],
+          hadPreExistingDirtyFiles: true,
+        };
+      },
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Refactor parser', tmpDir);
+
+    assert.equal(capturedBaselines.length, 1);
+    assert.equal(heliumCalls.length, 2);
+    assert.equal(heliumCalls[0].model, 'gemini-helium-high');
+    assert.equal(heliumCalls[1].model, 'claude-sonnet-5-5-high');
+    assert.equal(heliumCalls[1].skipPermissions, false, 'Permissions must stay identical');
+    assert.equal(heliumCalls[1].resumeConversationId, null, 'Must not resume conversation on exhausted pool');
+    assert.ok(heliumCalls[1].prompt.includes('inspect the existing workspace state'));
+    assert.ok(heliumCalls[1].prompt.includes('src/app.ts'));
+    assert.equal(reviewPrompts.length, 1);
+    assert.ok(!reviewPrompts[0].includes('QUOTA_PARTIAL_SHOULD_NOT_BE_VERIFIED'));
+    assert.ok(reviewPrompts[0].includes('Inspected partial changes and completed parser refactor.'));
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Astra read-only fallback preserves structured contract, and pauses when Codex is exhausted with no valid fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-astra-fallback-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let codexAllowed = true;
+  let fallbackAllowDocEdits: boolean | undefined;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: codexAllowed,
+        planType: 'plus',
+        primaryUsedPct: codexAllowed ? 10 : 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 60_000) / 1000),
+        secondaryUsedPct: 10,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.7 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.7 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      codexAllowed = false;
+      throw new QuotaExhaustedError({
+        poolId: 'codex',
+        provider: 'codex',
+        reason: 'Codex usage limit reached',
+        resetsAtIso: new Date(clock.nowMs + 60_000).toISOString(),
+        retryAfterMs: 60_000,
+      });
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      throw new Error('should not be called for chat_only');
+    },
+    async runReview<T>(opts: any) {
+      fallbackAllowDocEdits = opts.allowDocEdits;
+      const out: AstraTurnOutput = {
+        mode: 'chat_only',
+        chat_response: 'Answered via read-only fallback planner.',
+        delegation: null,
+      };
+      return {
+        conversationId: 'plan-fb-1',
+        rawText: JSON.stringify(out),
+        parsed: out as T,
+        durationSeconds: 0.5,
+        totalTokens: 50,
+      };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Explain architecture', tmpDir);
+
+    assert.equal(fallbackAllowDocEdits, false, 'Read-only Astra fallback must never grant write privileges');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    const lastAstra = orchestrator
+      .getStateSnapshot()
+      .timeline.find((e) => e.role === 'astra');
+    assert.ok(lastAstra);
+    assert.equal(lastAstra.model, 'claude-sonnet-5-5-medium');
+    assert.ok(lastAstra.markdown.includes('Answered via read-only fallback planner.'));
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Waiting for quota auto-resumes ONLY the review stage, guards concurrent retries, and cancels cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-wait-resume-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let astraCalls = 0;
+  let heliumCalls = 0;
+  let reviewCalls = 0;
+  let allExhausted = true;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: !allExhausted,
+        planType: 'plus',
+        primaryUsedPct: allExhausted ? 100 : 20,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 60_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: allExhausted ? 0.0 : 0.7 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: allExhausted ? 0.0 : 0.7 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  // Start healthy so Astra + Helium complete, then exhaust all pools right before review
+  allExhausted = false;
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      astraCalls += 1;
+      const plan = makePlanOutput('Add retry logic');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 10 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      heliumCalls += 1;
+      allExhausted = true; // Exhaust every pool before review starts!
+      return {
+        conversationId: 'h-1',
+        status: 'SUCCESS',
+        responseText: 'Implemented retry logic.',
+        durationSeconds: 1.0,
+        stepsSummary: [],
+      };
+    },
+    async runReview<T>() {
+      reviewCalls += 1;
+      const verdict = makeApproveVerdict('Approved after quota recovery.');
+      return {
+        conversationId: 'rev-1',
+        rawText: JSON.stringify(verdict),
+        parsed: verdict as T,
+        durationSeconds: 0.5,
+        totalTokens: 100,
+      };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+retry()', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Add retry logic', tmpDir);
+
+    const waitSnap = orchestrator.getStateSnapshot();
+    assert.equal(waitSnap.phase, 'waiting_for_quota');
+    assert.equal(waitSnap.quotaWait?.stage, 'sol_reviewing');
+    assert.equal(waitSnap.quotaWait?.affectedAgent, 'Reviewer');
+    assert.equal(clock.activeTimers().length, 1);
+
+    // Recover pools and fire timer + concurrent manual retry -> review must run EXACTLY ONCE!
+    allExhausted = false;
+    const p1 = orchestrator.retryWaitingQuota();
+    const p2 = orchestrator.retryWaitingQuota();
+    await Promise.all([p1, p2]);
+    await clock.advanceBy(120_000);
+
+    assert.equal(astraCalls, 1, 'Astra must NOT rerun');
+    assert.equal(heliumCalls, 1, 'Helium must NOT rerun');
+    assert.equal(reviewCalls, 1, 'Review must execute exactly once across concurrent retries & timer');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Session switch invalidates stale quota timers and cancelling sol_followup wait preserves intervention state', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-cancel-wait-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let exhaustAfterReject = false;
+  let followupCalls = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: !exhaustAfterReject,
+        planType: 'plus',
+        primaryUsedPct: exhaustAfterReject ? 100 : 20,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 60_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: exhaustAfterReject ? 0 : 0.7 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: exhaustAfterReject ? 0 : 0.7 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.7 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      const plan = makePlanOutput('Build queue');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 10 };
+    },
+    dispose() {},
+  };
+
+  let reviewPass = 0;
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      return {
+        conversationId: 'h-1',
+        status: 'SUCCESS',
+        responseText: 'Built queue.',
+        durationSeconds: 1.0,
+        stepsSummary: [],
+      };
+    },
+    async runReview<T>() {
+      reviewPass += 1;
+      if (reviewPass === 1) {
+        const reject = makeRejectVerdict('Race condition');
+        return { conversationId: 'rev-1', rawText: JSON.stringify(reject), parsed: reject as T, durationSeconds: 0.5, totalTokens: 50 };
+      }
+      followupCalls += 1;
+      return { conversationId: 'rev-1', rawText: 'Explanation.', parsed: 'Explanation.' as T, durationSeconds: 0.5, totalTokens: 20 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+q()', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Build queue', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+
+    // Now exhaust all pools and ask reviewer a follow-up question
+    exhaustAfterReject = true;
+    await orchestrator.handleIntervention('sol', 'Why is this a race?');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.equal(orchestrator.getStateSnapshot().quotaWait?.stage, 'sol_followup');
+
+    // Cancel while waiting -> MUST return to awaiting_intervention with verdict intact!
+    orchestrator.cancelActiveRun();
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+    assert.equal(orchestrator.getStateSnapshot().activeTask?.verdict?.rejection_headline, 'Race condition');
+    assert.equal(clock.activeTimers().length, 0);
+
+    // Re-enter wait, then switch session via resetSession -> timer cleared, nothing resumes into new session
+    await orchestrator.handleIntervention('sol', 'Why is this a race again?');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.equal(clock.activeTimers().length, 1);
+
+    orchestrator.resetSession();
+    assert.equal(clock.activeTimers().length, 0);
+    exhaustAfterReject = false;
+    await clock.advanceBy(300_000);
+    assert.equal(followupCalls, 0);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for review findings #1, #2, #3, #4, #6, #7, #8, #9
+// ---------------------------------------------------------------------------
+
+test('Resetting session during in-flight quota read prevents old run from registering a wait or leaking into the new session (#1)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-race-reset-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let resolveQuota!: (v: any) => void;
+  let quotaCalls = 0;
+  let codexTurnCalls = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: () => {
+        quotaCalls += 1;
+        if (quotaCalls === 1) {
+          return new Promise((resolve) => { resolveQuota = resolve; });
+        }
+        return Promise.resolve({
+          ordinaryUsageAllowed: true,
+          planType: 'plus',
+          primaryUsedPct: 10,
+          primaryWindowMins: 300,
+          primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+          secondaryUsedPct: 10,
+          secondaryWindowMins: 10080,
+          secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+        });
+      },
+      readAntigravityUsage: async () => [],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-old'; },
+    async runTurn<T>() {
+      codexTurnCalls += 1;
+      const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'STALE_LEAK', delegation: null };
+      return { turnId: 't1', rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return []; },
+    async runHelium() { throw new Error('unexpected'); },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    const promptPromise = orchestrator.handleUserPrompt('Old workspace prompt', '/old-ws');
+    // Wait until quota read is actually in-flight
+    for (let i = 0; i < 5 && !resolveQuota; i++) await Promise.resolve();
+    assert.ok(resolveQuota, 'Quota read should be in-flight');
+
+    // User switches to a brand-new session BEFORE quota read finishes
+    orchestrator.resetSession();
+    const newSessionId = orchestrator.getSessionId();
+
+    // Now the stale quota read resolves with Codex exhausted!
+    resolveQuota({
+      ordinaryUsageAllowed: false,
+      planType: 'plus',
+      primaryUsedPct: 100,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: Math.floor((clock.nowMs + 60_000) / 1000),
+      secondaryUsedPct: 10,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+    });
+    await promptPromise;
+
+    assert.equal(orchestrator.getSessionId(), newSessionId);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.equal(orchestrator.getStateSnapshot().quotaWait, null);
+    assert.equal(orchestrator.getStateSnapshot().timeline.length, 0);
+    assert.equal(clock.activeTimers().length, 0);
+    assert.equal(codexTurnCalls, 0);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Wait timer schedules from earliest compatible pool (including skipped pre-dispatch pools) and resumes when it recovers first (#2)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-earliest-pool-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  const oneMinIso = new Date(clock.nowMs + 60_000).toISOString();
+  const fourHourMs = 4 * 3600_000;
+  let geminiRecovered = false;
+  let codexBlocked = true;
+  const reviewModels: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: !codexBlocked,
+        planType: 'plus',
+        primaryUsedPct: codexBlocked ? 100 : 20,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 7 * 86_400_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 7 * 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: geminiRecovered ? 0.8 : 0.0, reset_time: oneMinIso },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8, reset_time: new Date(clock.nowMs + 7 * 86_400_000).toISOString() },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.8, reset_time: new Date(clock.nowMs + fourHourMs).toISOString() },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8, reset_time: new Date(clock.nowMs + 7 * 86_400_000).toISOString() },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      const plan = makePlanOutput('Earliest pool test');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      // Right before review: Gemini is already exhausted (1m reset), Codex is exhausted (7d reset).
+      // Only Sonnet is attempted and throws a 4-hour retry hint!
+      codexBlocked = true;
+      return { conversationId: 'h-1', status: 'SUCCESS', responseText: 'Done.', durationSeconds: 0.5, stepsSummary: [] };
+    },
+    async runReview<T>(opts: any) {
+      reviewModels.push(opts.model);
+      if (opts.model.includes('sonnet')) {
+        throw new QuotaExhaustedError({
+          poolId: 'antigravity_claude',
+          provider: 'antigravity',
+          reason: 'Sonnet 4h limit',
+          resetsAtIso: new Date(clock.nowMs + fourHourMs).toISOString(),
+          retryAfterMs: fourHourMs,
+        });
+      }
+      const v = makeApproveVerdict('Approved by recovered Gemini Neon!');
+      return { conversationId: 'rev-neon', rawText: JSON.stringify(v), parsed: v as T, durationSeconds: 0.5, totalTokens: 10 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    // Allow Astra to run on Codex before exhausting Codex for review
+    codexBlocked = false;
+    await orchestrator.handleUserPrompt('Run task', tmpDir);
+
+    const wait = orchestrator.getStateSnapshot().quotaWait;
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.ok(wait);
+    assert.equal(
+      wait.nextRetryAtIso,
+      oneMinIso,
+      'Must schedule for Gemini 1-minute reset instead of Sonnet 4-hour retry hint'
+    );
+
+    // Gemini recovers after 1 minute; Sonnet is still blocked for ~4 hours
+    geminiRecovered = true;
+    await clock.advanceBy(60_000);
+
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.deepEqual(reviewModels, ['claude-sonnet-5-5-medium', 'gemini-4-neon-medium']);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('getPoolNextEligible ignores healthy weekly window when only 5h is exhausted, uses later reset when both exhausted, and uses backoff when limiting window is unknown (#3)', async () => {
+  const clock = new DeterministicClock();
+  const oneMinIso = new Date(clock.nowMs + 60_000).toISOString();
+  const sevenDayIso = new Date(clock.nowMs + 7 * 86_400_000).toISOString();
+
+  let primaryUsed = 100;
+  let secondaryUsed = 20;
+
+  const mgr = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: false,
+        planType: 'plus',
+        primaryUsedPct: primaryUsed,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor(Date.parse(oneMinIso) / 1000),
+        secondaryUsedPct: secondaryUsed,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor(Date.parse(sevenDayIso) / 1000),
+      }),
+      readAntigravityUsage: async () => [],
+    },
+    { now: clock.now }
+  );
+
+  // Case 1: Only 5h exhausted + !ordinaryUsageAllowed -> waits 1m, NOT 7d!
+  const snap1 = await mgr.getQuotaSnapshot(true);
+  const next1 = mgr.getPoolNextEligible('codex', snap1, clock.now(), 1);
+  assert.equal(next1.resetsAtIso, oneMinIso);
+
+  // Case 2: Both 5h and weekly exhausted -> waits for later weekly reset (7d)
+  secondaryUsed = 100;
+  const snap2 = await mgr.getQuotaSnapshot(true);
+  const next2 = mgr.getPoolNextEligible('codex', snap2, clock.now(), 1);
+  assert.equal(next2.resetsAtIso, sevenDayIso);
+
+  // Case 3: !ordinaryUsageAllowed but neither window <= 2% (limiting window unknown) -> bounded backoff, NOT 7d!
+  primaryUsed = 40;
+  secondaryUsed = 40;
+  const snap3 = await mgr.getQuotaSnapshot(true);
+  const next3 = mgr.getPoolNextEligible('codex', snap3, clock.now(), 1);
+  assert.equal(next3.resetsAtIso, null);
+  assert.equal(next3.nextRetryAtMs, clock.now() + 30_000);
+});
+
+test('Repeated quota errors without reset hints escalate exponential backoff across successive timer retries up to cap and reset on success (#4)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-backoff-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let codexAttempts = 0;
+  let shouldSucceed = false;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => { throw new Error('unknown usage'); },
+      readAntigravityUsage: async () => { throw new Error('unknown usage'); },
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      codexAttempts += 1;
+      if (!shouldSucceed) {
+        throw new QuotaExhaustedError({
+          poolId: 'codex',
+          provider: 'codex',
+          reason: 'Rate limited without reset hint',
+          resetsAtIso: null,
+          retryAfterMs: null,
+        });
+      }
+      const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'Recovered!', delegation: null };
+      return { turnId: 'ok', rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return []; },
+    async runHelium() { throw new Error('unused'); },
+    // Omit runReview so Astra waits for Codex recovery deterministically
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Hello', tmpDir);
+
+    const delays: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const w = orchestrator.getStateSnapshot().quotaWait;
+      assert.ok(w, `expected waiting state on attempt ${i + 1}`);
+      const delay = Date.parse(w.nextRetryAtIso) - clock.now();
+      delays.push(delay);
+      await clock.advanceBy(delay);
+    }
+
+    assert.deepEqual(delays, [30_000, 60_000, 120_000, 300_000, 600_000, 900_000]);
+    assert.ok(codexAttempts >= 6);
+
+    // Next attempt succeeds -> failure streak resets to 0
+    shouldSucceed = true;
+    const wFinal = orchestrator.getStateSnapshot().quotaWait!;
+    await clock.advanceBy(Date.parse(wFinal.nextRetryAtIso) - clock.now());
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.equal(usageManager.getPoolFailureCount('codex'), 0);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Reviewer fallback respects discovered Antigravity model catalog when preferred effort variant is missing (#6)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-rev-catalog-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  const ONLY_SONNET_MEDIUM: DiscoveredModel[] = [
+    { id: 'gemini-helium-high', displayName: 'Gemini Helium (High)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'antigravity' },
+  ];
+  const dispatchedModels: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: false,
+        planType: 'plus',
+        primaryUsedPct: 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.01 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.5 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const snap = await usageManager.getQuotaSnapshot(true);
+  const decision = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'high',
+    strategy: 'sol', // Sol is exhausted -> fails over to Sonnet!
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: ONLY_SONNET_MEDIUM,
+    nowMs: clock.now(),
+  });
+  assert.ok(decision);
+  assert.equal(decision.family, 'sonnet');
+  assert.equal(
+    decision.modelId,
+    'claude-sonnet-5-5-medium',
+    'Must select discovered Sonnet Medium instead of missing hardcoded Sonnet High'
+  );
+
+  // Also test missing entire family cascades to another available family
+  const ONLY_NEON: DiscoveredModel[] = [
+    { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon (Medium)', provider: 'antigravity' },
+  ];
+  const snap2 = await usageManager.getQuotaSnapshot(true);
+  // Gemini exhausted too + no Sonnet in catalog + Sol exhausted -> null (none eligible)
+  assert.equal(
+    usageManager.selectEligibleReviewerFromSnapshot({
+      snapshot: snap2,
+      requestedEffort: 'high',
+      strategy: 'auto',
+      configuredSolModel: 'gpt-6.2-sol',
+      discoveredAntigravityModels: ONLY_NEON,
+      nowMs: clock.now(),
+    }),
+    null
+  );
+
+  dispatchedModels.push(decision.modelId);
+  assert.deepEqual(dispatchedModels, ['claude-sonnet-5-5-medium']);
+  store.dispose();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('Quota error from thread/resume preserves saved Astra thread ID and enters waiting instead of calling startThread (#7)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-resume-quota-'));
+  const store = new TelemetryStore(tmpDir);
+  const sessionStore = new ChatSessionStore(tmpDir);
+  const clock = new DeterministicClock();
+
+  sessionStore.upsert({
+    sessionId: 'sess-saved-1',
+    title: 'Saved Astra Chat',
+    workspacePath: tmpDir,
+    astraThreadId: 'thread-preserved-42',
+    astraPromptHash: null,
+    pendingAstraSyncNotes: ['Task X finished earlier'],
+    timeline: [{ id: 'm1', timestamp: new Date(clock.nowMs).toISOString(), role: 'user', kind: 'message', markdown: 'Hi' }],
+    createdAt: new Date(clock.nowMs).toISOString(),
+    updatedAt: new Date(clock.nowMs).toISOString(),
+  });
+
+  let startThreadCalls = 0;
+  let resumeCalls = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 20,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    isThreadLoaded() { return false; },
+    async resumeThread() {
+      resumeCalls += 1;
+      throw new QuotaExhaustedError({
+        poolId: 'codex',
+        provider: 'codex',
+        reason: 'thread/resume rate limited',
+        resetsAtIso: new Date(clock.nowMs + 120_000).toISOString(),
+        retryAfterMs: 120_000,
+      });
+    },
+    async startThread() {
+      startThreadCalls += 1;
+      return 'should-never-be-created';
+    },
+    async runTurn<T>() {
+      throw new Error('should not run turn when resume hit quota');
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return []; },
+    async runHelium() { throw new Error('unused'); },
+    // Omit runReview so Astra pauses for Codex recovery
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    sessionStore,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    orchestrator.loadSavedSession('sess-saved-1');
+    await orchestrator.handleUserPrompt('Continue our chat', tmpDir);
+
+    assert.equal(resumeCalls, 1);
+    assert.equal(startThreadCalls, 0, 'Must NOT replace saved thread when thread/resume hit quota');
+    assert.equal(orchestrator.getMemoryState().astraThreadId, 'thread-preserved-42');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Unsent Astra sync notes stay durable across Antigravity fallback and reload during waiting_for_quota (#8)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-sync-notes-'));
+  const store = new TelemetryStore(tmpDir);
+  const sessionStore = new ChatSessionStore(tmpDir);
+  const clock = new DeterministicClock();
+  let codexAvailable = false;
+  const codexReceivedTexts: string[] = [];
+
+  sessionStore.upsert({
+    sessionId: 'sess-sync-1',
+    title: 'Sync Notes Chat',
+    workspacePath: tmpDir,
+    astraThreadId: 'thread-sync-1',
+    astraPromptHash: null,
+    pendingAstraSyncNotes: ['EARLIER_COMPLETED_TASK_NOTE'],
+    timeline: [{ id: 'm1', timestamp: new Date(clock.nowMs).toISOString(), role: 'user', kind: 'message', markdown: 'Init' }],
+    createdAt: new Date(clock.nowMs).toISOString(),
+    updatedAt: new Date(clock.nowMs).toISOString(),
+  });
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: codexAvailable,
+        planType: 'plus',
+        primaryUsedPct: codexAvailable ? 15 : 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 120_000) / 1000),
+        secondaryUsedPct: 15,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 'thread-sync-1'; },
+    async runTurn<T>(opts: any) {
+      codexReceivedTexts.push(opts.text);
+      const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'Codex back online.', delegation: null };
+      return { turnId: 't-ok', rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() { throw new Error('unused'); },
+    async runReview<T>() {
+      const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'FALLBACK_REPLY_TEXT', delegation: null };
+      return { conversationId: 'fb-1', rawText: JSON.stringify(out), parsed: out as T, durationSeconds: 0.4, totalTokens: 20 };
+    },
+  };
+
+  const orch1 = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    sessionStore,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    orch1.loadSavedSession('sess-sync-1');
+    // Fallback handles turn 1 while Codex is down
+    await orch1.handleUserPrompt('Question while Codex down', tmpDir);
+
+    const savedAfterFallback = sessionStore.get('sess-sync-1')!;
+    assert.equal(savedAfterFallback.pendingAstraSyncNotes.length, 2);
+    assert.ok(savedAfterFallback.pendingAstraSyncNotes[0].includes('EARLIER_COMPLETED_TASK_NOTE'));
+    assert.ok(savedAfterFallback.pendingAstraSyncNotes[1].includes('FALLBACK_REPLY_TEXT'));
+
+    // Codex recovers on turn 2 -> receives BOTH the earlier note AND the fallback recap in order!
+    codexAvailable = true;
+    await orch1.handleUserPrompt('Follow-up after recovery', tmpDir);
+    assert.equal(codexReceivedTexts.length, 1);
+    const earlierIdx = codexReceivedTexts[0].indexOf('EARLIER_COMPLETED_TASK_NOTE');
+    const fallbackIdx = codexReceivedTexts[0].indexOf('FALLBACK_REPLY_TEXT');
+    assert.ok(earlierIdx >= 0 && fallbackIdx > earlierIdx);
+    assert.equal(sessionStore.get('sess-sync-1')!.pendingAstraSyncNotes.length, 0);
+  } finally {
+    orch1.dispose();
+  }
+
+  // Sub-test: reload while planning is waiting preserves unsent notes on disk
+  sessionStore.upsert({
+    sessionId: 'sess-wait-disk',
+    title: 'Reload Wait Test',
+    workspacePath: tmpDir,
+    astraThreadId: 'thread-wait-disk',
+    astraPromptHash: null,
+    pendingAstraSyncNotes: ['MUST_SURVIVE_RELOAD_NOTE'],
+    timeline: [],
+    createdAt: new Date(clock.nowMs).toISOString(),
+    updatedAt: new Date(clock.nowMs).toISOString(),
+  });
+  codexAvailable = false;
+  const orch2 = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: { async listModels() { return []; }, async runHelium() { throw new Error('unused'); } },
+    telemetry: store,
+    usageManager,
+    sessionStore,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    orch2.loadSavedSession('sess-wait-disk');
+    await orch2.handleUserPrompt('Blocked prompt', tmpDir);
+    assert.equal(orch2.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.deepEqual(sessionStore.get('sess-wait-disk')!.pendingAstraSyncNotes, ['MUST_SURVIVE_RELOAD_NOTE']);
+  } finally {
+    orch2.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Failed revision review keeps original reviewer thread ID and verdict intact after cancelling wait (#9)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-thread-atomic-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let startThreadSeq = 0;
+  let solReviewAttempts = 0;
+  const followupThreadIds: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 20,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread(opts) {
+      if (!opts.ephemeral) return 'thread-astra-main';
+      return `thread-sol-${++startThreadSeq}`;
+    },
+    async runTurn<T>(opts: any) {
+      if (opts.threadId === 'thread-astra-main') {
+        const plan = makePlanOutput('Atomic thread task');
+        return { turnId: 'ta', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 5 };
+      }
+      if (!opts.outputSchema) {
+        followupThreadIds.push(opts.threadId);
+        return { turnId: 'tf', rawText: 'Original thread reply.', parsed: 'Original thread reply.' as T, durationMs: 5 };
+      }
+      solReviewAttempts += 1;
+      if (solReviewAttempts === 1) {
+        const rej = makeRejectVerdict('Original rejection finding');
+        return { turnId: 'tr1', rawText: JSON.stringify(rej), parsed: rej as T, durationMs: 5 };
+      }
+      // Revision review fails with quota AFTER startThread returned thread-sol-2!
+      throw new QuotaExhaustedError({
+        poolId: 'codex',
+        provider: 'codex',
+        reason: 'Revision review hit 429',
+        resetsAtIso: new Date(clock.nowMs + 120_000).toISOString(),
+        retryAfterMs: 120_000,
+      });
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return []; },
+    async runHelium() {
+      return { conversationId: 'h-1', status: 'SUCCESS', responseText: 'Edited.', durationSeconds: 0.5, stepsSummary: [] };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'sol',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Do atomic thread task', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+    assert.equal(orchestrator.getMemoryState().reviewerConversationId, 'thread-sol-1');
+
+    // Send revision to Helium -> revision review starts thread-sol-2 then hits quota -> waits
+    await orchestrator.handleIntervention('helium', 'Fix it');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+
+    // Cancel wait -> reviewer thread ID MUST still be thread-sol-1 (NOT thread-sol-2!)
+    orchestrator.cancelActiveRun();
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+    assert.equal(orchestrator.getMemoryState().reviewerConversationId, 'thread-sol-1');
+    assert.equal(
+      orchestrator.getStateSnapshot().activeTask?.verdict?.rejection_headline,
+      'Original rejection finding'
+    );
+
+    // Clear block so follow-up executes on the original reviewer thread
+    usageManager.clearPoolBlock('codex');
+    await orchestrator.handleIntervention('sol', 'Explain your original finding');
+    assert.deepEqual(followupThreadIds, ['thread-sol-1']);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests for round-2 review findings #1, #2, #3, #4, #6, #7
+// ---------------------------------------------------------------------------
+
+test('Stopping an actively running resumed Astra turn transitions cleanly to idle and accepts new prompts (R2 #1)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-stop-resumed-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let codexBlocked = true;
+  let turnCall = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: !codexBlocked,
+        planType: 'plus',
+        primaryUsedPct: codexBlocked ? 100 : 10,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 60_000) / 1000),
+        secondaryUsedPct: 10,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>(opts: any) {
+      turnCall += 1;
+      if (turnCall === 1) {
+        // Stay pending until user presses Stop
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener('abort', () => reject(new Error('Turn cancelled by user')), { once: true });
+        });
+      }
+      const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'New prompt succeeded!', delegation: null };
+      return { turnId: 't2', rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: { async listModels() { return []; }, async runHelium() { throw new Error('unused'); } },
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('First prompt', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+
+    // Pool recovers and user resumes Astra turn (which stays in-flight)
+    codexBlocked = false;
+    const resumePromise = orchestrator.retryWaitingQuota();
+    for (let i = 0; i < 6 && turnCall === 0; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+    assert.equal(orchestrator.getStateSnapshot().phase, 'astra_planning');
+
+    // Press Stop while resumed Astra turn is actively running!
+    orchestrator.cancelActiveRun();
+    await resumePromise;
+
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle', 'Phase must NOT remain stuck in astra_planning');
+
+    // Chat must immediately accept a new prompt
+    await orchestrator.handleUserPrompt('Second prompt', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.ok(orchestrator.getStateSnapshot().timeline.some((e) => e.markdown.includes('New prompt succeeded!')));
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Resetting session while approval finalization is pending prevents old approval from mutating new chat (R2 #2)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-finalize-race-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let resolveFinalize!: () => void;
+  let notifyFinalizeStarted!: () => void;
+  const finalizeStarted = new Promise<void>((resolve) => { notifyFinalizeStarted = resolve; });
+
+  const origFinalize = store.finalizeTask.bind(store);
+  store.finalizeTask = async (params) => {
+    await new Promise<void>((resolve) => {
+      resolveFinalize = resolve;
+      notifyFinalizeStarted();
+    });
+    return origFinalize(params);
+  };
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread(opts) { return opts.ephemeral ? 't-sol' : 't-astra'; },
+    async runTurn<T>(opts: any) {
+      if (opts.threadId === 't-sol') {
+        const v = makeApproveVerdict('STALE_APPROVAL_MUST_NOT_LEAK');
+        return { turnId: 't-rev', rawText: JSON.stringify(v), parsed: v as T, durationMs: 5 };
+      }
+      const plan = makePlanOutput('Finalize race');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      return { conversationId: 'h-1', status: 'SUCCESS', responseText: 'Done.', durationSeconds: 0.5, stepsSummary: [] };
+    },
+    async runReview<T>() {
+      const v = makeApproveVerdict('STALE_APPROVAL_MUST_NOT_LEAK');
+      return { conversationId: 'r-1', rawText: JSON.stringify(v), parsed: v as T, durationSeconds: 0.5, totalTokens: 10 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    const runPromise = orchestrator.handleUserPrompt('Run task', tmpDir);
+    await finalizeStarted;
+    assert.ok(resolveFinalize, 'finalizeTask should be pending');
+
+    // User switches to a new session while finalizeTask is awaiting
+    orchestrator.resetSession();
+    const newSessionId = orchestrator.getSessionId();
+
+    // Now the stale finalizeTask resolves!
+    resolveFinalize();
+    await runPromise;
+
+    assert.equal(orchestrator.getSessionId(), newSessionId);
+    assert.equal(orchestrator.getStateSnapshot().timeline.length, 0, 'Stale approval must NOT appear in new session');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Helium wait schedule includes temporarily blocked fallback pool and resumes when it recovers first (R2 #3)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-helium-wait-pool-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  const fourHourMs = 4 * 3600_000;
+  const oneMinMs = 60_000;
+  const heliumModelsCalled: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 10,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 10,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.8 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  // Pre-block Gemini for 4 hours and Claude for 1 minute (snapshot is stale 80%)
+  usageManager.markPoolBlocked({
+    poolId: 'antigravity_gemini',
+    provider: 'antigravity',
+    reason: 'Gemini 4h cooldown',
+    resetsAtIso: new Date(clock.nowMs + fourHourMs).toISOString(),
+    retryAfterMs: fourHourMs,
+  });
+  usageManager.markPoolBlocked({
+    poolId: 'antigravity_claude',
+    provider: 'antigravity',
+    reason: 'Claude 1m cooldown',
+    resetsAtIso: new Date(clock.nowMs + oneMinMs).toISOString(),
+    retryAfterMs: oneMinMs,
+  });
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread() { return 't-astra'; },
+    async runTurn<T>() {
+      const plan = makePlanOutput('Blocked Helium pools');
+      return { turnId: 't1', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium(opts) {
+      heliumModelsCalled.push(opts.model);
+      return { conversationId: 'h-claude', status: 'SUCCESS', responseText: 'Completed on Claude.', durationSeconds: 0.5, stepsSummary: [] };
+    },
+    async runReview<T>() {
+      const v = makeApproveVerdict('Approved!');
+      return { conversationId: 'r-1', rawText: JSON.stringify(v), parsed: v as T, durationSeconds: 0.5, totalTokens: 10 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Implement feature', tmpDir);
+
+    const wait = orchestrator.getStateSnapshot().quotaWait;
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.ok(wait);
+    assert.ok(wait.affectedPools.includes('antigravity_claude'), 'Temporarily blocked Claude pool must be scheduled');
+    assert.equal(
+      Date.parse(wait.nextRetryAtIso),
+      clock.now() + oneMinMs,
+      'Must schedule for Claude 1-minute cooldown instead of Gemini 4-hour cooldown'
+    );
+
+    await clock.advanceBy(oneMinMs);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.deepEqual(heliumModelsCalled, ['claude-sonnet-5-5-high']);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Astra fallback failing delegation contract excludes that pool, tries Gemini planner, and does not redispatch invalid Claude planner (R2 #4 & #7)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-astra-incompat-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  const plannerModelsCalled: string[] = [];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: false,
+        planType: 'plus',
+        primaryUsedPct: 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 120_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() { throw new Error('unused'); },
+    async runReview<T>(opts: any) {
+      plannerModelsCalled.push(opts.model);
+      if (opts.model.includes('sonnet')) {
+        // Invalid structured delegation contract!
+        return {
+          conversationId: 'bad-claude',
+          rawText: '{}',
+          parsed: { mode: 'delegate_to_helium', chat_response: 'oops', delegation: null } as unknown as T,
+          durationSeconds: 0.2,
+          totalTokens: 10,
+        };
+      }
+      // Valid structured contract from Gemini Neon fallback planner!
+      const valid: AstraTurnOutput = { mode: 'chat_only', chat_response: 'Planned safely by Gemini fallback.', delegation: null };
+      return { conversationId: 'good-gemini', rawText: JSON.stringify(valid), parsed: valid as T, durationSeconds: 0.3, totalTokens: 20 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: {
+      async listModels() { return []; },
+      async startThread() { return 't-astra'; },
+      async runTurn() { throw new Error('codex exhausted'); },
+      dispose() {},
+    },
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Plan something', tmpDir);
+
+    assert.deepEqual(plannerModelsCalled, ['claude-sonnet-5-5-medium', 'gemini-4-neon-medium']);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+
+    // Verify telemetry recorded the actual fallback provider/model/stage/outcome (R2 #7)
+    const bundle = await store.exportBundle();
+    const agentTurns = bundle.agentTurns as Array<Record<string, any>>;
+    assert.equal(agentTurns.length, 1);
+    assert.equal(agentTurns[0].stage, 'astra_planning');
+    assert.equal(agentTurns[0].provider, 'antigravity');
+    assert.equal(agentTurns[0].model_id, 'gemini-4-neon-medium');
+    assert.equal(Number(agentTurns[0].used_fallback), 1);
+    assert.equal(agentTurns[0].outcome, 'chat_only');
+    // Verification counters MUST remain 0!
+    assert.equal((bundle.summary as any).totalSolReviews, 0);
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Reviewer follow-up fallback records actual provider/model in agentTurns without incrementing verification counters (R2 #7)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-followup-tel-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let codexAvailable = true;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: codexAvailable,
+        planType: 'plus',
+        primaryUsedPct: codexAvailable ? 15 : 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 15,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread(opts) { return opts.ephemeral ? 't-sol-1' : 't-astra-1'; },
+    async runTurn<T>(opts: any) {
+      if (opts.threadId === 't-astra-1') {
+        const plan = makePlanOutput('Followup telemetry');
+        return { turnId: 'ta', rawText: JSON.stringify(plan), parsed: plan as T, durationMs: 5 };
+      }
+      const rej = makeRejectVerdict('Original Sol rejection');
+      return { turnId: 'tr', rawText: JSON.stringify(rej), parsed: rej as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium() {
+      return { conversationId: 'h-1', status: 'SUCCESS', responseText: 'Edited.', durationSeconds: 0.4, stepsSummary: [] };
+    },
+    async runReview<T>() {
+      return { conversationId: 'fu-sonnet', rawText: 'Sonnet follow-up reply.', parsed: 'Sonnet follow-up reply.' as T, durationSeconds: 0.3, totalTokens: 15 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'sol', // Initial review runs on Sol
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/app.ts'], statusShort: ' M src/app.ts', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Do task', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+
+    // Now Codex goes down -> follow-up falls back to Claude Sonnet!
+    codexAvailable = false;
+    await orchestrator.handleIntervention('sol', 'Explain the issue');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+
+    const bundle = await store.exportBundle();
+    assert.equal((bundle.summary as any).totalSolReviews, 1, 'Follow-up must NOT increment verification review count');
+    const agentTurns = bundle.agentTurns as Array<Record<string, any>>;
+    const followupTurn = agentTurns.find((t) => t.stage === 'sol_followup');
+    assert.ok(followupTurn, 'sol_followup must be recorded in agentTurns');
+    assert.equal(followupTurn.provider, 'antigravity');
+    assert.equal(followupTurn.model_id, 'claude-sonnet-5-5-medium');
+    assert.equal(Number(followupTurn.used_fallback), 1);
+    assert.equal(followupTurn.outcome, 'answered');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('With empty unverified Antigravity catalog, recovery enters waiting instead of dispatching hardcoded model IDs (R2 #6)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-unverified-cat-'));
+  const store = new TelemetryStore(tmpDir);
+  const clock = new DeterministicClock();
+  let agyDispatches = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: false,
+        planType: 'plus',
+        primaryUsedPct: 100,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 120_000) / 1000),
+        secondaryUsedPct: 10,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: {
+      async listModels() { return []; },
+      async startThread() { return 't-astra'; },
+      async runTurn() { throw new Error('exhausted'); },
+      dispose() {},
+    },
+    helium: {
+      async listModels() { return []; },
+      async runHelium() { agyDispatches += 1; throw new Error('must not dispatch'); },
+      async runReview() { agyDispatches += 1; throw new Error('must not dispatch'); },
+    },
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewerStrategy: 'auto',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }), // Empty unverified catalog!
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Hello', tmpDir);
+    assert.equal(agyDispatches, 0, 'Must NOT dispatch hardcoded Antigravity model IDs without verified catalog');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'waiting_for_quota');
+  } finally {
+    orchestrator.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Above-high model variants are excluded from reviewer selection (including pinned) and Astra planning fallback', async () => {
+  const clock = new DeterministicClock();
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 30,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const snap = await usageManager.getQuotaSnapshot(true);
+
+  // 1. Catalog has ONLY neon xhigh + sonnet high -> pinned neon MUST fail over to sonnet (not pick xhigh or unverified neon-high)
+  const onlyNeonXhighCatalog: DiscoveredModel[] = [
+    { id: 'gemini-4-neon-xhigh', displayName: 'Gemini Neon (XHigh)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'antigravity' },
+  ];
+  assert.equal(
+    usageManager.resolveReviewerModelForFamily({
+      family: 'neon',
+      effort: 'high',
+      configuredSolModel: 'gpt-6.2-sol',
+      discoveredAntigravityModels: onlyNeonXhighCatalog,
+      requireVerifiedCatalog: false,
+    }),
+    null,
+    'Neon with only xhigh variant must return null even when requireVerifiedCatalog is false'
+  );
+  const pinnedNeon = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'medium',
+    strategy: 'neon',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: onlyNeonXhighCatalog,
+    nowMs: clock.now(),
+  });
+  assert.ok(pinnedNeon);
+  assert.equal(pinnedNeon.family, 'sonnet');
+  assert.equal(pinnedNeon.modelId, 'claude-sonnet-5-5-high');
+
+  // 2. Display-name XHigh variant is also excluded even without -xhigh suffix in ID
+  const mixedNeonCatalog: DiscoveredModel[] = [
+    { id: 'gemini-4-neon-default', displayName: 'Gemini Neon (XHigh)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-xhigh', displayName: 'Gemini Neon (XHigh)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-max', displayName: 'Gemini Neon (Max)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon (Medium)', provider: 'antigravity' },
+  ];
+  const neonPicked = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'high',
+    strategy: 'neon',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: mixedNeonCatalog,
+    nowMs: clock.now(),
+  });
+  assert.ok(neonPicked);
+  assert.equal(neonPicked.modelId, 'gemini-4-neon-medium');
+  assert.equal(neonPicked.displayLabel, 'Gemini Neon (Medium)');
+
+  // 3. Pinned Sol with above-high model ID fails over to eligible Antigravity reviewer instead of dispatching xhigh
+  const solFailover = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'high',
+    strategy: 'sol',
+    configuredSolModel: 'gpt-6.2-sol-xhigh',
+    discoveredAntigravityModels: mixedNeonCatalog,
+    nowMs: clock.now(),
+  });
+  assert.ok(solFailover);
+  assert.equal(solFailover.family, 'neon');
+  assert.equal(solFailover.modelId, 'gemini-4-neon-medium');
+
+  // 4. Astra planning fallback excludes above-high variants even when they would score higher
+  const planAlt = usageManager.findAlternativePlanningModel({
+    requestedEffort: 'high',
+    discoveredModels: [
+      { id: 'gemini-4-neon-xhigh', displayName: 'Gemini Neon (XHigh)', provider: 'antigravity' },
+      { id: 'claude-sonnet-5-5-max', displayName: 'Claude Sonnet 5.5 (Max)', provider: 'antigravity' },
+      { id: 'gemini-helium-high', displayName: 'Gemini Helium (High)', provider: 'antigravity' },
+    ],
+    snapshot: snap,
+    nowMs: clock.now(),
+  });
+  assert.ok(planAlt);
+  assert.equal(planAlt.modelId, 'gemini-helium-high');
+
+  const planOnlyAboveHigh = usageManager.findAlternativePlanningModel({
+    requestedEffort: 'high',
+    discoveredModels: [
+      { id: 'gemini-4-neon-xhigh', displayName: 'Gemini Neon (XHigh)', provider: 'antigravity' },
+      { id: 'claude-sonnet-5-5-extra-high', displayName: 'Claude Sonnet 5.5 (Extra High)', provider: 'antigravity' },
+    ],
+    snapshot: snap,
+    nowMs: clock.now(),
+  });
+  assert.equal(planOnlyAboveHigh, null);
+
+  // 5. Unrelated Helium coding fallback remains intact and can still pick xhigh models from another pool
+  const heliumAlt = usageManager.findAlternativeHeliumModel({
+    currentModel: 'gemini-helium-high',
+    discoveredModels: [
+      { id: 'claude-sonnet-5-5-xhigh', displayName: 'Claude Sonnet 5.5 (XHigh)', provider: 'antigravity' },
+    ],
+    snapshot: snap,
+    nowMs: clock.now(),
+  });
+  assert.ok(heliumAlt);
+  assert.equal(heliumAlt.modelId, 'claude-sonnet-5-5-xhigh');
+});
+
+test('Custom reviewerPriorityOrder governs preview, initial review, failover, and Helium fallback carries final summary instructions when review is skipped', async () => {
+  const clock = new DeterministicClock();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-priority-failover-'));
+  const store = new TelemetryStore(dir);
+  const reviewSequence: string[] = [];
+  const heliumRuns: Array<{ model: string; prompt: string }> = [];
+  let reviewPassEnabled = true;
+  let neonThrowsQuota = true;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 20, // 80% rem
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: null,
+        secondaryUsedPct: 20, // 80% rem
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: null,
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const codex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread(opts) { return opts.ephemeral ? 'sol-thread' : 'astra-thread'; },
+    async runTurn<T>(opts: any) {
+      if (opts.threadId === 'astra-thread') {
+        const out: AstraTurnOutput = {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating.',
+          delegation: {
+            task_title: 'Priority test',
+            review_needed: true,
+            review_reason: 'Standard feature.',
+            helium_instructions: {
+              objective: 'Implement feature',
+              target_files: ['src/f.ts'],
+              invariants_to_preserve: [],
+              verification_commands: ['npm test'],
+            },
+            sol_verification: { effort: 'medium', must_verify: ['Check f'], summary_instructions: 'Done.' },
+          },
+        };
+        return { turnId: 'ta', rawText: '', parsed: out as T, durationMs: 5 };
+      }
+      reviewSequence.push(`codex:${opts.model}`);
+      const v: SolVerdictOutput = {
+        approved: true,
+        max_gravity: 'none',
+        final_user_response: 'Approved by Sol fallback per priority order.',
+        docs_updated: [],
+        optional_low_notes: [],
+        rejection_headline: null,
+        issues: [],
+      };
+      return { turnId: 'ts', rawText: '', parsed: v as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const helium: IHeliumDriver = {
+    async listModels() { return DISCOVERED_AGY_MODELS; },
+    async runHelium(opts) {
+      heliumRuns.push({ model: opts.model, prompt: opts.prompt });
+      if (!reviewPassEnabled && heliumRuns.length === 2) {
+        return {
+          conversationId: null,
+          status: 'FAILED',
+          responseText: '',
+          durationSeconds: 0.2,
+          stepsSummary: [],
+          quotaExhausted: {
+            poolId: 'antigravity_gemini',
+            provider: 'antigravity',
+            reason: 'Gemini 429 quota exceeded',
+            resetsAtIso: null,
+            retryAfterMs: 60_000,
+          },
+        };
+      }
+      return {
+        conversationId: `h-${heliumRuns.length}`,
+        status: 'SUCCESS',
+        responseText: 'Completed with fallback summary.',
+        durationSeconds: 1,
+        stepsSummary: [],
+      };
+    },
+    async runReview<T>(opts: any) {
+      reviewSequence.push(`agy:${opts.model}`);
+      if (neonThrowsQuota && /neon/i.test(opts.model)) {
+        throw new QuotaExhaustedError({
+          poolId: 'antigravity_gemini',
+          provider: 'antigravity',
+          reason: 'Neon 429 rate limit',
+          resetsAtIso: null,
+          retryAfterMs: 60_000,
+        });
+      }
+      const v: SolVerdictOutput = {
+        approved: true,
+        max_gravity: 'none',
+        final_user_response: 'Approved by agy reviewer.',
+        docs_updated: [],
+        optional_low_notes: [],
+        rejection_headline: null,
+        issues: [],
+      };
+      return { conversationId: 'r1', rawText: '', parsed: v as T, durationSeconds: 1, totalTokens: 100 };
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex,
+    helium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewPassEnabled,
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['neon', 'sol', 'sonnet'],
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: DISCOVERED_AGY_MODELS }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/f.ts'], statusShort: '', diffText: '+f', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    await usageManager.getQuotaSnapshot(true);
+    // Preview routing MUST follow neon -> sol -> sonnet
+    assert.equal(orch.getStateSnapshot().previewRouting?.family, 'neon');
+
+    // Initial review picks Neon, Neon hits quota -> falls back to SOL (NOT Sonnet!)
+    await orch.handleUserPrompt('Run priority test', dir);
+    assert.deepEqual(reviewSequence, ['agy:gemini-4-neon-medium', 'codex:gpt-6.2-sol']);
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+
+    // Review disabled + Helium hits quota on primary -> coding fallback receives final summary instructions & completes without review
+    usageManager.clearPoolBlock('antigravity_gemini');
+    reviewPassEnabled = false;
+    await orch.handleUserPrompt('Run fallback summary test', dir);
+    assert.equal(reviewSequence.length, 2, 'no reviewer called when review is disabled');
+    assert.equal(heliumRuns.length, 3);
+    assert.equal(heliumRuns[1].model, 'gemini-helium-high');
+    assert.ok(heliumRuns[2].model.includes('sonnet'), 'Helium failed over to Claude coding model');
+    assert.ok(
+      heliumRuns[2].prompt.includes('Final User-Facing Summary (No Independent Review)'),
+      'coding fallback must also receive final user-facing summary instructions'
+    );
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity catalog selection prefers requested tier over hardcoded Neon High, avoids silent escalation, and represents fixed/only-higher capabilities honestly', async () => {
+  const clock = new DeterministicClock();
+  let codexUsed5h = 20;
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: codexUsed5h,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: null,
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: null,
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.01 }, // Force Neon/Sol
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const snap = await usageManager.getQuotaSnapshot(true);
+
+  // 1. Non-hardcoded Neon Medium variant beats hardcoded Neon High when requesting medium
+  const neonCustomMed = usageManager.resolveReviewerModelForFamily({
+    family: 'neon',
+    effort: 'medium',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: [
+      { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+      { id: 'gemini-4.1-neon-med', displayName: 'Gemini 4.1 Neon (Medium)', provider: 'antigravity' },
+    ],
+  });
+  assert.ok(neonCustomMed);
+  assert.equal(neonCustomMed.modelId, 'gemini-4.1-neon-med');
+  assert.equal(neonCustomMed.effectiveEffort, 'medium');
+  assert.equal(neonCustomMed.effortMode, 'exact');
+
+  // 2. When medium is missing and catalog has [low, high], pick low (never silently escalate to high)
+  const neonDowngraded = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'medium',
+    strategy: 'neon',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: [
+      { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+      { id: 'gemini-4-neon-low', displayName: 'Gemini Neon (Low)', provider: 'antigravity' },
+    ],
+    nowMs: clock.now(),
+  });
+  assert.ok(neonDowngraded);
+  assert.equal(neonDowngraded.modelId, 'gemini-4-neon-low');
+  assert.equal(neonDowngraded.effort, 'low');
+  assert.equal(neonDowngraded.requestedEffort, 'medium');
+  assert.equal(neonDowngraded.effortMode, 'downgraded');
+  assert.match(neonDowngraded.reason, /used lower tier low/);
+
+  // 3. When low is missing and catalog has [untagged/fixed, high], pick untagged instead of escalating to high
+  const neonFixed = usageManager.resolveReviewerModelForFamily({
+    family: 'neon',
+    effort: 'low',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: [
+      { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+      { id: 'gemini-4-neon', displayName: 'Gemini Neon', provider: 'antigravity' },
+    ],
+  });
+  assert.ok(neonFixed);
+  assert.equal(neonFixed.modelId, 'gemini-4-neon');
+  assert.equal(neonFixed.effortMode, 'fixed');
+  assert.match(neonFixed.effortNote || '', /fixed\/unspecified effort/);
+
+  // 4. When ONLY higher variant (high) exists in family, report effort='high' and higher_only honestly
+  const neonOnlyHigh = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: snap,
+    requestedEffort: 'medium',
+    strategy: 'neon',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredAntigravityModels: [
+      { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+    ],
+    nowMs: clock.now(),
+  });
+  assert.ok(neonOnlyHigh);
+  assert.equal(neonOnlyHigh.modelId, 'gemini-4-neon-high');
+  assert.equal(neonOnlyHigh.effort, 'high');
+  assert.equal(neonOnlyHigh.requestedEffort, 'medium');
+  assert.equal(neonOnlyHigh.effortMode, 'higher_only');
+  assert.match(neonOnlyHigh.reason, /unavailable in catalog/);
+
+  // 5. Codex Sol with fixed single effort tier reports fixed mode & actual tier honestly
+  const solFixed = usageManager.resolveReviewerModelForFamily({
+    family: 'sol',
+    effort: 'high',
+    configuredSolModel: 'gpt-6.2-sol',
+    discoveredCodexModels: [
+      { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'codex', efforts: ['medium'] },
+    ],
+  });
+  assert.ok(solFixed);
+  assert.equal(solFixed.effectiveEffort, 'medium');
+  assert.equal(solFixed.effortMode, 'fixed');
+  assert.match(solFixed.effortNote || '', /fixed effort \(medium; requested high\)/);
+
+  // 6. Quota-driven reduction still throttles Sol high -> medium in conservation mode
+  codexUsed5h = 85; // 15% rem <= 25% reserve
+  const tightSnap = await usageManager.getQuotaSnapshot(true);
+  const solThrottled = usageManager.selectEligibleReviewerFromSnapshot({
+    snapshot: tightSnap,
+    requestedEffort: 'high',
+    strategy: 'auto',
+    reviewerPriorityOrder: ['sol', 'neon', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+    thresholds: { neonMin5hForHeliumReservePct: 95 }, // Force Sol conservation tier
+    nowMs: clock.now(),
+  });
+  assert.ok(solThrottled);
+  assert.equal(solThrottled.family, 'sol');
+  assert.equal(solThrottled.effort, 'medium');
+  assert.equal(solThrottled.requestedEffort, 'high');
+  assert.equal(solThrottled.effortMode, 'downgraded');
+  assert.match(solThrottled.reason, /throttled high -> medium/);
+});

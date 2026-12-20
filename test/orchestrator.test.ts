@@ -1,0 +1,1156 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { captureBaselineSnapshot, capturePostHeliumDelta } from '../src/drivers/gitSnapshot.js';
+import {
+  ASTRA_TURN_JSON_SCHEMA,
+  clampAstraEffort,
+  isValidAstraTurnOutput,
+  normalizeReviewerEffort,
+  parseHeliumReviewEscalation,
+  resolveAstraReviewDecision,
+  SOL_VERDICT_JSON_SCHEMA,
+} from '../src/orchestrator/schemas.js';
+import {
+  AgentBridgeOrchestrator,
+  BridgeConfig,
+  ICodexDriver,
+  IHeliumDriver,
+} from '../src/orchestrator/stateMachine.js';
+import { TelemetryStore } from '../src/telemetry/store.js';
+import type { AstraTurnOutput, DiscoveredModel, SolVerdictOutput } from '../src/types.js';
+import {
+  ActiveUsageManager,
+  DEFAULT_REVIEWER_PRIORITY_ORDER,
+  DEFAULT_USAGE_THRESHOLDS,
+  formatReviewerEffortLabel,
+  getReviewerEffortTelemetryValue,
+  normalizeReviewerPriorityOrder,
+} from '../src/usage/usageManager.js';
+
+function assertStrictOpenAISchema(node: any, trail = 'root'): void {
+  if (!node || typeof node !== 'object') return;
+  if (node.type === 'object') {
+    assert.equal(
+      node.additionalProperties,
+      false,
+      `${trail} must set additionalProperties: false`
+    );
+    const propKeys = Object.keys(node.properties || {}).sort();
+    const reqKeys = [...(node.required || [])].sort();
+    assert.deepEqual(reqKeys, propKeys, `${trail} required[] must match properties keys`);
+    for (const [k, child] of Object.entries(node.properties || {})) {
+      assertStrictOpenAISchema(child, `${trail}.${k}`);
+    }
+  }
+  if (node.items) {
+    assertStrictOpenAISchema(node.items, `${trail}[]`);
+  }
+  if (Array.isArray(node.anyOf)) {
+    node.anyOf.forEach((branch: any, idx: number) =>
+      assertStrictOpenAISchema(branch, `${trail}.anyOf[${idx}]`)
+    );
+  }
+}
+
+test('ASTRA_TURN_JSON_SCHEMA and SOL_VERDICT_JSON_SCHEMA satisfy strict OpenAI Structured Outputs rules', () => {
+  assertStrictOpenAISchema(ASTRA_TURN_JSON_SCHEMA, 'AstraTurnSchema');
+  assertStrictOpenAISchema(SOL_VERDICT_JSON_SCHEMA, 'SolVerdictSchema');
+
+  // Hard ceiling: schema enum & parser accept only low | medium | high
+  const effortProp =
+    ASTRA_TURN_JSON_SCHEMA.properties.delegation.anyOf[1].properties.sol_verification.properties
+      .effort;
+  assert.deepEqual(effortProp.enum, ['low', 'medium', 'high']);
+  assert.ok(!/xhigh|extra high/i.test(effortProp.description) || /never/i.test(effortProp.description));
+
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  );
+  assert.deepEqual(pkg.contributes.configuration.properties['agentbridge.astraEffort'].enum, [
+    'low',
+    'medium',
+    'high',
+  ]);
+
+  const baseDelegation = (effort: string) => ({
+    mode: 'delegate_to_helium',
+    chat_response: 'ok',
+    delegation: {
+      task_title: 'T',
+      helium_instructions: {
+        objective: 'obj',
+        target_files: [],
+        invariants_to_preserve: [],
+        verification_commands: [],
+      },
+      sol_verification: {
+        effort,
+        must_verify: [],
+        summary_instructions: 'sum',
+      },
+    },
+  });
+  assert.equal(isValidAstraTurnOutput(baseDelegation('low')), true);
+  assert.equal(isValidAstraTurnOutput(baseDelegation('medium')), true);
+  assert.equal(isValidAstraTurnOutput(baseDelegation('high')), true);
+  assert.equal(isValidAstraTurnOutput(baseDelegation('xhigh')), false);
+  assert.equal(isValidAstraTurnOutput(baseDelegation('max')), false);
+  assert.equal(clampAstraEffort('xhigh'), 'high');
+  assert.equal(clampAstraEffort('max'), 'high');
+  assert.equal(clampAstraEffort('extra high'), 'high');
+  assert.equal(clampAstraEffort('high'), 'high');
+  assert.equal(clampAstraEffort('medium'), 'medium');
+  assert.equal(clampAstraEffort('low'), 'low');
+});
+
+test('gitSnapshot isolates Helium changes from pre-existing dirty workspace files', async () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-git-test-'));
+  try {
+    execFileSync('git', ['init'], { cwd: tmpRepo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo });
+
+    fs.writeFileSync(path.join(tmpRepo, 'unrelated.txt'), 'v1\n');
+    fs.writeFileSync(path.join(tmpRepo, 'feature.ts'), 'export const x = 1;\n');
+    execFileSync('git', ['add', '.'], { cwd: tmpRepo });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo });
+
+    fs.writeFileSync(path.join(tmpRepo, 'unrelated.txt'), 'pre-existing dirty edit\n');
+    fs.writeFileSync(path.join(tmpRepo, 'old-scratch.txt'), 'ignore me\n');
+
+    const baseline = await captureBaselineSnapshot(tmpRepo);
+    assert.equal(baseline.hadDirtyFiles, true);
+
+    fs.writeFileSync(path.join(tmpRepo, 'feature.ts'), 'export const x = 42;\n');
+    fs.writeFileSync(path.join(tmpRepo, 'feature.test.ts'), 'assert(x === 42);\n');
+
+    const delta = await capturePostHeliumDelta(baseline);
+    assert.deepEqual(delta.changedFiles.sort(), ['feature.test.ts', 'feature.ts']);
+    assert.ok(delta.diffText.includes('+export const x = 42;'));
+    assert.ok(!delta.diffText.includes('pre-existing dirty edit'));
+    assert.equal(delta.untrackedSnapshots.length, 1);
+    assert.equal(delta.untrackedSnapshots[0].file, 'feature.test.ts');
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('ActiveUsageManager cascades Sonnet -> Neon -> Sol while protecting shared Codex quota & weekly limits', async () => {
+  let state = {
+    codexUsed5h: 45, // 55% rem
+    codexUsedWk: 18, // 82% rem
+    claudeRem5h: 1.0, // 100% rem
+    claudeRemWk: 1.0, // 100% rem
+    geminiRem5h: 0.48, // 48% rem
+    geminiRemWk: 0.86, // 86% rem
+  };
+
+  const mgr = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: true,
+      planType: 'plus',
+      primaryUsedPct: state.codexUsed5h,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: Math.floor(Date.now() / 1000) + 7200,
+      secondaryUsedPct: state.codexUsedWk,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: Math.floor(Date.now() / 1000) + 400000,
+    }),
+    readAntigravityUsage: async () => [
+      {
+        name: 'Gemini Models',
+        buckets: [
+          { id: 'gemini-5h', name: 'Five Hour', window: '5h', remaining_fraction: state.geminiRem5h },
+          { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: state.geminiRemWk },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        buckets: [
+          { id: '3p-5h', name: 'Five Hour', window: '5h', remaining_fraction: state.claudeRem5h },
+          { id: '3p-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: state.claudeRemWk },
+        ],
+      },
+    ],
+  });
+
+  // 1. Sonnet healthy -> picks Sonnet (saving shared Codex!)
+  const snap1 = await mgr.getQuotaSnapshot(true);
+  const d1 = mgr.selectReviewerFromSnapshot({
+    snapshot: snap1,
+    requestedEffort: 'high',
+    strategy: 'auto',
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.equal(d1.family, 'sonnet');
+  assert.equal(d1.modelId, 'claude-sonnet-5-5-high');
+  assert.equal(d1.provider, 'antigravity');
+  assert.equal(snap1.bottleneckPool, 'codex');
+
+  // 2. Sonnet 5h runs out (6% rem), weekly still 80% -> cascades to Gemini Neon so Codex (52%) stays higher!
+  state = { ...state, codexUsed5h: 48, claudeRem5h: 0.06, claudeRemWk: 0.8, geminiRem5h: 0.45 };
+  const snap2 = await mgr.getQuotaSnapshot(true);
+  const d2 = mgr.selectReviewerFromSnapshot({
+    snapshot: snap2,
+    requestedEffort: 'xhigh',
+    strategy: 'auto',
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.equal(d2.family, 'neon');
+  assert.equal(d2.modelId, 'gemini-4-neon-high');
+  assert.equal(d2.effort, 'high');
+
+  // 3. Sonnet 5h resets to 100%, BUT Sonnet weekly is low (12% <= 15%) -> protects weekly limit & uses Neon!
+  state = { ...state, claudeRem5h: 1.0, claudeRemWk: 0.12, geminiRem5h: 0.42 };
+  const snap3 = await mgr.getQuotaSnapshot(true);
+  const d3 = mgr.selectReviewerFromSnapshot({
+    snapshot: snap3,
+    requestedEffort: 'medium',
+    strategy: 'auto',
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.equal(d3.family, 'neon');
+  assert.equal(d3.modelId, 'gemini-4-neon-medium');
+
+  // 4. Both Sonnet 5h (5%) AND Gemini 5h (14% <= 18% Helium reserve) low -> falls back to Codex Sol!
+  state = { ...state, claudeRem5h: 0.05, claudeRemWk: 0.6, geminiRem5h: 0.14, codexUsed5h: 40 };
+  const snap4 = await mgr.getQuotaSnapshot(true);
+  const d4 = mgr.selectReviewerFromSnapshot({
+    snapshot: snap4,
+    requestedEffort: 'high',
+    strategy: 'auto',
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.equal(d4.family, 'sol');
+  assert.equal(d4.modelId, 'gpt-6.2-sol');
+  assert.equal(d4.provider, 'codex');
+
+    // 5. Shared Codex drops below 25% reserve -> Astra effort throttles down to 'low'
+  state = { ...state, codexUsed5h: 80 }; // 20% remaining
+  const snap5 = await mgr.getQuotaSnapshot(true);
+  const astraEff = mgr.resolveAstraEffort('high', snap5);
+  assert.equal(astraEff.effort, 'low');
+  assert.ok(astraEff.throttledReason?.includes('Shared Codex reserve'));
+
+  // 6. Legacy xhigh/max Astra effort caps at 'high' when healthy and throttles to 'low' when Codex is low
+  const astraMaxLow = mgr.resolveAstraEffort('max', snap5);
+  assert.equal(astraMaxLow.effort, 'low');
+  state = { ...state, codexUsed5h: 30 }; // 70% remaining
+  const snapHealthy = await mgr.getQuotaSnapshot(true);
+  const astraXhighHealthy = mgr.resolveAstraEffort('xhigh', snapHealthy);
+  assert.equal(astraXhighHealthy.effort, 'high');
+  assert.equal(mgr.resolveAstraEffort('medium', snapHealthy).effort, 'medium');
+  assert.equal(mgr.resolveAstraEffort('low', snapHealthy).effort, 'low');
+});
+
+test('End-to-end auto-offload to Sonnet + session tracking & lazy Astra sync', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-sonnet-e2e-'));
+  const store = new TelemetryStore(tmpDir);
+
+  const codexTurnModels: string[] = [];
+  const agyReviewModels: string[] = [];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: true,
+      planType: 'plus',
+      primaryUsedPct: 45,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: Math.floor(Date.now() / 1000) + 5000,
+      secondaryUsedPct: 20,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: Math.floor(Date.now() / 1000) + 300000,
+    }),
+    readAntigravityUsage: async () => [
+      {
+        name: 'Gemini Models',
+        buckets: [
+          { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.48 },
+          { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.85 },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        buckets: [
+          { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.95 },
+          { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 },
+        ],
+      },
+    ],
+  });
+
+  const mockCodex: ICodexDriver = {
+    async listModels(): Promise<DiscoveredModel[]> {
+      return [];
+    },
+    async startThread(opts) {
+      return opts.ephemeral ? 'thread-sol' : 'thread-astra-main';
+    },
+    async runTurn<T>(opts: any) {
+      codexTurnModels.push(opts.model);
+      const planOut: AstraTurnOutput = {
+        mode: 'delegate_to_helium',
+        chat_response: 'Delegating JWT check.',
+        delegation: {
+          task_title: 'Implement JWT expiry check',
+          helium_instructions: {
+            objective: 'Add expiry check in auth.ts',
+            target_files: ['src/auth.ts'],
+            invariants_to_preserve: [],
+            verification_commands: ['npm test'],
+          },
+          sol_verification: {
+            effort: 'high',
+            must_verify: ['Expiry tolerance'],
+            summary_instructions: 'Summarize JWT expiry changes.',
+          },
+        },
+      };
+      return { turnId: 't-astra-1', rawText: JSON.stringify(planOut), parsed: planOut as T, durationMs: 80 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() {
+      return [];
+    },
+    async runHelium() {
+      return {
+        conversationId: 'agy-helium-1',
+        status: 'SUCCESS',
+        responseText: 'Implemented JWT check and passed tests.',
+        durationSeconds: 3.5,
+        stepsSummary: ['edit_file'],
+      };
+    },
+    async runReview<T>(opts: any) {
+      agyReviewModels.push(opts.model);
+      const verdict: SolVerdictOutput = {
+        approved: true,
+        max_gravity: 'none',
+        final_user_response: 'Verified by Sonnet: JWT expiry validation added and all tests pass.',
+        docs_updated: [
+          {
+            file: 'docs/auth.md',
+            summary: 'Documented JWT expiry validation and clock-skew tolerance.',
+            location_source: 'agents_md',
+          },
+        ],
+        optional_low_notes: [],
+        rejection_headline: null,
+        issues: [],
+      };
+      return {
+        conversationId: 'agy-sonnet-rev-1',
+        rawText: JSON.stringify(verdict),
+        parsed: verdict as T,
+        durationSeconds: 2.8,
+        totalTokens: 4200,
+      };
+    },
+  };
+
+  const cfg: BridgeConfig = {
+    astraModel: 'gpt-6.3-astra',
+    astraEffort: 'medium',
+    heliumModel: 'gemini-helium-high',
+    reviewPassEnabled: true,
+    reviewerEffort: 'medium',
+    reviewerStrategy: 'auto',
+    reviewerPriorityOrder: [...DEFAULT_REVIEWER_PRIORITY_ORDER],
+    solModel: 'gpt-6.2-sol',
+    heliumSkipPermissions: true,
+    thresholds: DEFAULT_USAGE_THRESHOLDS,
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => cfg,
+    gitHooks: {
+      captureBaseline: async (cwd) => ({
+        cwd,
+        isGitRepo: true,
+        hasHeadCommit: true,
+        fileDigests: new Map(),
+        hadDirtyFiles: false,
+      }),
+      captureDelta: async () => ({
+        changedFiles: ['src/auth.ts'],
+        statusShort: ' M src/auth.ts',
+        diffText: '+checkExpiry(token)',
+        untrackedSnapshots: [],
+        hadPreExistingDirtyFiles: false,
+      }),
+    },
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Add JWT expiry check', tmpDir);
+
+    // Codex ran ONLY once (for Astra planning); review was offloaded 100% to Claude Sonnet 5.5 via Antigravity!
+    // Configured reviewerEffort ('medium') overrides Astra's proposed 'high'.
+    assert.deepEqual(codexTurnModels, ['gpt-6.3-astra']);
+    assert.deepEqual(agyReviewModels, ['claude-sonnet-5-5-medium']);
+
+    const summary = await store.getSummary();
+    assert.equal(summary.codexReviewsOffloadedCount, 1);
+    assert.equal(summary.recentSessions.length, 1);
+    assert.equal(summary.recentSessions[0].sonnetReviews, 1);
+    assert.equal(summary.recentSessions[0].codexReviewsOffloaded, 1);
+    assert.equal(summary.recentRoutingDecisions.length, 1);
+    assert.equal(summary.recentRoutingDecisions[0].chosenFamily, 'sonnet');
+    assert.ok(summary.bottleneckBreakdown.some((b) => b.pool === 'codex'));
+  } finally {
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Rejection & 3-agent intervention: Reviewer catches high-gravity landmine -> user questions reviewer -> sends Helium to revise -> approves', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-orch-reject-'));
+  const store = new TelemetryStore(tmpDir);
+
+  let solReviewPass = 0;
+  const seenCodexEfforts: Array<{ threadId: string; effort?: string }> = [];
+  const heliumResumeIds: Array<string | null | undefined> = [];
+  let rejectedEvents = 0;
+
+  const mockCodex: ICodexDriver = {
+    async listModels() {
+      return [];
+    },
+    async startThread(opts) {
+      return opts.ephemeral ? `thread-sol-${++solReviewPass}` : 'thread-astra-main';
+    },
+    async runTurn<T>(opts: any) {
+      seenCodexEfforts.push({ threadId: opts.threadId, effort: opts.effort });
+      if (opts.threadId === 'thread-astra-main') {
+        const planOut: AstraTurnOutput = {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating rate limiter.',
+          delegation: {
+            task_title: 'Rate limiter middleware',
+            helium_instructions: {
+              objective: 'Implement Redis sliding window',
+              target_files: ['src/rate.ts'],
+              invariants_to_preserve: [],
+              verification_commands: ['npm test'],
+            },
+            sol_verification: {
+              effort: 'xhigh',
+              must_verify: ['Atomicity'],
+              summary_instructions: 'Summarize rate limiter.',
+            },
+          },
+        };
+        return { turnId: 'ta1', rawText: JSON.stringify(planOut), parsed: planOut as T, durationMs: 40 };
+      }
+
+      if (!opts.outputSchema) {
+        return {
+          turnId: 'ts-followup',
+          rawText: 'Yes, separate GET and INCR calls allow parallel requests to bypass the cap.',
+          parsed: 'Yes, separate GET and INCR calls allow parallel requests to bypass the cap.' as T,
+          durationMs: 30,
+        };
+      }
+
+      if (solReviewPass === 1) {
+        const rejectVerdict: SolVerdictOutput = {
+          approved: false,
+          max_gravity: 'high',
+          final_user_response: null,
+          docs_updated: [],
+          optional_low_notes: [],
+          rejection_headline: 'Non-atomic Redis check/increment race condition',
+          issues: [
+            {
+              id: 'ISS-1',
+              gravity: 'high',
+              category: 'future_landmine',
+              subcategory: 'concurrency_bug',
+              file: 'src/rate.ts',
+              start_line: 18,
+              end_line: 25,
+              why_it_matters: 'Concurrent burst bypasses rate limit.',
+              suggested_fix: 'Use atomic Lua script.',
+            },
+          ],
+        };
+        return { turnId: 'ts1', rawText: JSON.stringify(rejectVerdict), parsed: rejectVerdict as T, durationMs: 60 };
+      }
+
+      const approveVerdict: SolVerdictOutput = {
+        approved: true,
+        max_gravity: 'none',
+        final_user_response: 'Rate limiter now uses an atomic Lua script and passes concurrency tests.',
+        docs_updated: [],
+        optional_low_notes: [],
+        rejection_headline: null,
+        issues: [],
+      };
+      return { turnId: 'ts2', rawText: JSON.stringify(approveVerdict), parsed: approveVerdict as T, durationMs: 60 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() {
+      return [];
+    },
+    async runHelium(opts) {
+      heliumResumeIds.push(opts.resumeConversationId);
+      return {
+        conversationId: 'agy-conv-fixed-99',
+        status: 'SUCCESS',
+        responseText: 'Updated src/rate.ts.',
+        durationSeconds: 3.1,
+        stepsSummary: [],
+      };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'xhigh', // Legacy above-high setting must be clamped to 'high'
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({
+        cwd,
+        isGitRepo: true,
+        hasHeadCommit: true,
+        fileDigests: new Map(),
+        hadDirtyFiles: false,
+      }),
+      captureDelta: async () => ({
+        changedFiles: ['src/rate.ts'],
+        statusShort: ' M src/rate.ts',
+        diffText: '+redis.eval(LUA_SCRIPT)',
+        untrackedSnapshots: [],
+        hadPreExistingDirtyFiles: false,
+      }),
+    },
+  });
+
+  orchestrator.on('solRejected', () => {
+    rejectedEvents += 1;
+  });
+
+  try {
+    await orchestrator.handleUserPrompt('Build Redis rate limiter', tmpDir);
+    assert.equal(rejectedEvents, 1);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+
+    await orchestrator.handleIntervention('sol', 'Is this really exploitable?');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'awaiting_intervention');
+
+    await orchestrator.handleIntervention('helium', 'Switch to a Lua script.');
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.deepEqual(heliumResumeIds, [null, 'agy-conv-fixed-99']);
+
+    // Astra planning stays capped at 'high' (independent of reviewerEffort),
+    // while reviewer turns (Sol review #1, Sol follow-up, Sol review #2) use configured reviewerEffort ('medium').
+    for (const call of seenCodexEfforts) {
+      const expected = call.threadId === 'thread-astra-main' ? 'high' : 'medium';
+      assert.equal(call.effort, expected, `Expected ${call.threadId} effort ${expected}, got ${call.effort}`);
+    }
+    assert.equal(orchestrator.getStateSnapshot().config.astraEffort, 'high');
+    assert.equal(orchestrator.getStateSnapshot().config.reviewerEffort, 'medium');
+
+    const summary = await store.getSummary();
+    assert.equal(summary.totalTasks, 1);
+    assert.equal(summary.approvedAfterRevisions, 1);
+    assert.equal(summary.totalSolReviews, 2);
+    assert.equal(summary.reviewsWithCaughtIssues, 1);
+    assert.equal(summary.solCatchRatePct, 50);
+    assert.equal(summary.gravityCounts.high, 1);
+    assert.equal(summary.categoryCounts.future_landmine, 1);
+  } finally {
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('package.json settings, schema review decision, and priority order normalization', () => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  );
+  const props = pkg.contributes.configuration.properties;
+  assert.equal(props['agentbridge.reviewPassEnabled'].type, 'boolean');
+  assert.equal(props['agentbridge.reviewPassEnabled'].default, true);
+  assert.equal(props['agentbridge.reviewerPriorityOrder'].type, 'array');
+  assert.equal(props['agentbridge.reviewerPriorityOrder'].uniqueItems, true);
+  assert.equal(props['agentbridge.reviewerPriorityOrder'].minItems, 3);
+  assert.equal(props['agentbridge.reviewerPriorityOrder'].maxItems, 3);
+  assert.deepEqual(props['agentbridge.reviewerPriorityOrder'].default, ['sonnet', 'neon', 'sol']);
+  assert.deepEqual(props['agentbridge.reviewerPriorityOrder'].items.enum, ['sonnet', 'neon', 'sol']);
+
+  // Schema requires review_needed & review_reason for strict OpenAI outputs
+  const delProps = ASTRA_TURN_JSON_SCHEMA.properties.delegation.anyOf[1];
+  assert.ok(delProps.required.includes('review_needed'));
+  assert.ok(delProps.required.includes('review_reason'));
+  assert.equal(delProps.properties.review_needed.type, 'boolean');
+  assert.equal(delProps.properties.review_reason.type, 'string');
+
+  // Legacy/missing decision defaults conservatively to requiring review
+  assert.deepEqual(
+    resolveAstraReviewDecision({
+      task_title: 'Legacy',
+      helium_instructions: { objective: 'x', target_files: [], invariants_to_preserve: [], verification_commands: [] },
+      sol_verification: { effort: 'medium', must_verify: [], summary_instructions: 's' },
+    }).reviewNeeded,
+    true
+  );
+  assert.equal(
+    resolveAstraReviewDecision({
+      task_title: 'Small',
+      review_needed: false,
+      review_reason: 'Single CSS spacing tweak.',
+      helium_instructions: { objective: 'x', target_files: [], invariants_to_preserve: [], verification_commands: [] },
+      sol_verification: { effort: 'low', must_verify: [], summary_instructions: 's' },
+    }).reviewNeeded,
+    false
+  );
+  assert.equal(
+    isValidAstraTurnOutput({
+      mode: 'delegate_to_helium',
+      chat_response: 'ok',
+      delegation: {
+        task_title: 'Bad',
+        review_needed: 'yes',
+        helium_instructions: { objective: 'x', target_files: [], invariants_to_preserve: [], verification_commands: [] },
+        sol_verification: { effort: 'medium', must_verify: [], summary_instructions: 's' },
+      },
+    }),
+    false
+  );
+
+  // Priority normalization handles missing, duplicate, invalid, case, and non-array inputs
+  assert.deepEqual(normalizeReviewerPriorityOrder(undefined), ['sonnet', 'neon', 'sol']);
+  assert.deepEqual(normalizeReviewerPriorityOrder(['sol', 'sol', 'invalid', 123]), ['sol', 'sonnet', 'neon']);
+  assert.deepEqual(normalizeReviewerPriorityOrder([' NEON ', 'SOL']), ['neon', 'sol', 'sonnet']);
+  assert.deepEqual(normalizeReviewerPriorityOrder(['sol', 'neon', 'sonnet']), ['sol', 'neon', 'sonnet']);
+
+  // Escalation marker parsing
+  const esc = parseHeliumReviewEscalation('Summary text\nAGENTBRIDGE_REQUIRE_REVIEW: modifies auth permissions\nDone.');
+  assert.equal(esc.escalated, true);
+  assert.equal(esc.reason, 'modifies auth permissions');
+  assert.ok(!esc.cleanedText.includes('AGENTBRIDGE_REQUIRE_REVIEW'));
+});
+
+test('ActiveUsageManager honors custom reviewerPriorityOrder without hardcoded Sonnet bias, preserving reserves & pins', async () => {
+  let state = {
+    codexUsed5h: 20, // 80% rem
+    codexUsedWk: 20, // 80% rem
+    claudeRem5h: 0.9, // 90% rem
+    claudeRemWk: 0.9, // 90% rem
+    geminiRem5h: 0.85, // 85% rem
+    geminiRemWk: 0.85, // 85% rem
+  };
+  const mgr = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: true,
+      planType: 'plus',
+      primaryUsedPct: state.codexUsed5h,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: null,
+      secondaryUsedPct: state.codexUsedWk,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: null,
+    }),
+    readAntigravityUsage: async () => [
+      {
+        name: 'Gemini Models',
+        buckets: [
+          { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: state.geminiRem5h },
+          { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: state.geminiRemWk },
+        ],
+      },
+      {
+        name: 'Claude and GPT models',
+        buckets: [
+          { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: state.claudeRem5h },
+          { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: state.claudeRemWk },
+        ],
+      },
+    ],
+  });
+
+  const snap1 = await mgr.getQuotaSnapshot(true);
+  // All 3 healthy -> custom order sol -> neon -> sonnet picks Sol directly!
+  const pickSol = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap1,
+    requestedEffort: 'high',
+    strategy: 'auto',
+    reviewerPriorityOrder: ['sol', 'neon', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.ok(pickSol);
+  assert.equal(pickSol.family, 'sol');
+  assert.equal(pickSol.effort, 'high');
+  assert.match(pickSol.reason, /sol -> neon -> sonnet/);
+
+  // Custom order neon -> sol -> sonnet picks Neon directly!
+  const pickNeon = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap1,
+    requestedEffort: 'medium',
+    strategy: 'auto',
+    reviewerPriorityOrder: ['neon', 'sol', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.ok(pickNeon);
+  assert.equal(pickNeon.family, 'neon');
+
+  // Pinned sonnet stays first preference even when priority order starts with sol
+  const pickPinned = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap1,
+    requestedEffort: 'medium',
+    strategy: 'sonnet',
+    reviewerPriorityOrder: ['sol', 'neon', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.ok(pickPinned);
+  assert.equal(pickPinned.family, 'sonnet');
+  assert.match(pickPinned.reason, /Fallback order: sol -> neon -> sonnet/);
+
+  // When pinned sonnet is excluded/unavailable, fallback follows configured order (sol -> neon)
+  const pickPinnedFallback = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap1,
+    requestedEffort: 'medium',
+    strategy: 'sonnet',
+    reviewerPriorityOrder: ['sol', 'neon', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+    excludedFamilies: ['sonnet'],
+  });
+  assert.ok(pickPinnedFallback);
+  assert.equal(pickPinnedFallback.family, 'sol');
+  assert.match(pickPinnedFallback.reason, /Pinned Sonnet unavailable; failed over \(sol -> neon -> sonnet\)/);
+
+  // Reserve protection still holds: Codex at 20% (<= 25% reserve) yields to healthy Neon!
+  state = { ...state, codexUsed5h: 80 };
+  const snap2 = await mgr.getQuotaSnapshot(true);
+  const pickAfterReserve = mgr.selectEligibleReviewerFromSnapshot({
+    snapshot: snap2,
+    requestedEffort: 'high',
+    strategy: 'auto',
+    reviewerPriorityOrder: ['sol', 'neon', 'sonnet'],
+    configuredSolModel: 'gpt-6.2-sol',
+  });
+  assert.ok(pickAfterReserve);
+  assert.equal(pickAfterReserve.family, 'neon');
+  assert.match(pickAfterReserve.reason, /Codex 5h at shared reserve/);
+});
+
+test('Review skip flows: setting disabled overrides Astra, Astra skip works, Helium escalation runs review, failed run is not success, and metrics stay separate', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-skip-review-'));
+  const store = new TelemetryStore(tmpDir);
+
+  let reviewCalls = 0;
+  let quotaReads = 0;
+  let heliumPrompts: string[] = [];
+  let nextAstraReviewNeeded = true;
+  let nextAstraReviewReason = 'Changes permission checks.';
+  let nextHeliumStatus: 'SUCCESS' | 'FAILED' = 'SUCCESS';
+  let nextHeliumText = 'Updated button spacing. Ran npm test: pass. No limitations.';
+  let reviewPassEnabled = false;
+  const astraInputs: string[] = [];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => {
+      quotaReads += 1;
+      return {
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 30,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: null,
+        secondaryUsedPct: 20,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: null,
+      };
+    },
+    readAntigravityUsage: async () => {
+      quotaReads += 1;
+      return [
+        { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.8 }, { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 }] },
+        { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.8 }, { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 }] },
+      ];
+    },
+  });
+
+  const mockCodex: ICodexDriver = {
+    async listModels() { return []; },
+    async startThread(opts) { return opts.ephemeral ? 'sol-t' : 'astra-t'; },
+    async runTurn<T>(opts: any) {
+      astraInputs.push(String(opts.text));
+      const planOut: AstraTurnOutput = {
+        mode: 'delegate_to_helium',
+        chat_response: 'Delegating task.',
+        delegation: {
+          task_title: 'Task',
+          review_needed: nextAstraReviewNeeded,
+          review_reason: nextAstraReviewReason,
+          helium_instructions: {
+            objective: 'Edit file',
+            target_files: ['src/a.ts'],
+            invariants_to_preserve: [],
+            verification_commands: ['npm test'],
+          },
+          sol_verification: {
+            effort: 'medium',
+            must_verify: ['Verify permissions'],
+            summary_instructions: 'Summarize changes.',
+          },
+        },
+      };
+      return { turnId: 'ta', rawText: '', parsed: planOut as T, durationMs: 10 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() { return []; },
+    async runHelium(opts) {
+      heliumPrompts.push(opts.prompt);
+      return {
+        conversationId: 'h1',
+        status: nextHeliumStatus,
+        responseText: nextHeliumText,
+        durationSeconds: 1.2,
+        stepsSummary: [],
+        rawError: nextHeliumStatus === 'FAILED' ? 'Build exited 1' : undefined,
+      };
+    },
+    async runReview<T>() {
+      reviewCalls += 1;
+      const v: SolVerdictOutput = {
+        approved: true,
+        max_gravity: 'none',
+        final_user_response: 'Reviewed and approved after escalation.',
+        docs_updated: [],
+        optional_low_notes: [],
+        rejection_headline: null,
+        issues: [],
+      };
+      return { conversationId: 'r1', rawText: '', parsed: v as T, durationSeconds: 1, totalTokens: 100 };
+    },
+  };
+
+  const orchestrator = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      reviewPassEnabled,
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/a.ts'], statusShort: ' M src/a.ts', diffText: '+a', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  try {
+    // 1. Setting disabled overrides Astra's review_needed: true, even if Helium emits escalation marker
+    reviewPassEnabled = false;
+    nextAstraReviewNeeded = true;
+    nextHeliumText = 'Final summary from Helium.\nAGENTBRIDGE_REQUIRE_REVIEW: extra risk';
+    const quotaBefore = quotaReads;
+    await orchestrator.handleUserPrompt('First task', tmpDir);
+
+    assert.equal(reviewCalls, 0);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.equal(orchestrator.getStateSnapshot().previewRouting, null);
+    assert.ok(heliumPrompts[0].includes('Final User-Facing Summary (No Independent Review)'));
+    assert.ok(!heliumPrompts[0].includes('AGENTBRIDGE_REQUIRE_REVIEW:'));
+
+    const tl1 = orchestrator.getStateSnapshot().timeline;
+    const heliumReports1 = tl1.filter((e) => e.kind === 'helium_report');
+    const heliumFinals1 = tl1.filter((e) => e.kind === 'helium_final');
+    const solApproved1 = tl1.filter((e) => e.kind === 'sol_approved');
+    assert.equal(heliumReports1.length, 0, 'no duplicate helium_report when skipped');
+    assert.equal(solApproved1.length, 0, 'no synthetic approval entry');
+    assert.equal(heliumFinals1.length, 1);
+    assert.equal(heliumFinals1[0].reviewSkipped, true);
+    assert.equal(heliumFinals1[0].reviewSkipSource, 'setting');
+    assert.ok(quotaReads >= quotaBefore); // planning + helium reads only
+
+    // 2. Setting enabled + Astra skips review (small isolated change) -> completes directly AND drains sync note from #1
+    reviewPassEnabled = true;
+    nextAstraReviewNeeded = false;
+    nextAstraReviewReason = 'One small isolated CSS tweak.';
+    nextHeliumText = 'Adjusted padding in a.ts. npm test passed.';
+    await orchestrator.handleUserPrompt('Second task', tmpDir);
+
+    assert.ok(astraInputs[1].includes('skipped by setting disabled'), 'previous skipped task queued Astra sync note');
+    assert.equal(reviewCalls, 0);
+    assert.ok(heliumPrompts[1].includes('AGENTBRIDGE_REQUIRE_REVIEW:'), 'Astra-skip prompt allows Helium escalation');
+    const finals2 = orchestrator.getStateSnapshot().timeline.filter((e) => e.kind === 'helium_final');
+    assert.equal(finals2.length, 2);
+    assert.equal(finals2[1].reviewSkipSource, 'astra');
+    assert.equal(finals2[1].reviewSkipReason, 'One small isolated CSS tweak.');
+
+    // 3. Setting enabled + Astra skips + Helium escalates -> independent review runs!
+    nextHeliumText = 'Changed auth middleware.\nAGENTBRIDGE_REQUIRE_REVIEW: touches security permissions';
+    await orchestrator.handleUserPrompt('Third task', tmpDir);
+    assert.equal(reviewCalls, 1, 'Helium escalation must trigger independent review when enabled');
+
+    // 4. Setting disabled + Helium FAILED -> NOT completed as skipped/success!
+    reviewPassEnabled = false;
+    nextHeliumStatus = 'FAILED';
+    nextHeliumText = 'Failed during tests.';
+    await orchestrator.handleUserPrompt('Fourth task', tmpDir);
+    assert.equal(orchestrator.getStateSnapshot().phase, 'idle');
+    assert.equal(
+      orchestrator.getStateSnapshot().timeline.filter((e) => e.kind === 'helium_final').length,
+      2,
+      'failed run must not push helium_final success card'
+    );
+
+    const summary = await store.getSummary();
+    assert.equal(summary.completedWithoutReview, 2);
+    assert.equal(summary.skippedBySetting, 1);
+    assert.equal(summary.skippedByAstra, 1);
+    assert.equal(summary.totalSolReviews, 1);
+    assert.equal(summary.approvedFirstPass, 1);
+    assert.equal(summary.firstPassApprovalRatePct, 100, 'skipped runs must not dilute approval rate');
+    assert.equal(summary.recentSuccessfulPrompts.length, 1, 'skipped/failed runs must not enter approved prompts');
+  } finally {
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Shared reviewerEffort setting overrides Astra proposal across preview, prompt, review, follow-up, revision, timeline, and telemetry', async () => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  );
+  const revEffortProp = pkg.contributes.configuration.properties['agentbridge.reviewerEffort'];
+  assert.equal(revEffortProp.type, 'string');
+  assert.deepEqual(revEffortProp.enum, ['low', 'medium', 'high']);
+  assert.equal(revEffortProp.default, 'medium');
+
+  // Missing / invalid normalize to 'medium'; above-high clamps to 'high'
+  assert.equal(normalizeReviewerEffort(undefined), 'medium');
+  assert.equal(normalizeReviewerEffort(null), 'medium');
+  assert.equal(normalizeReviewerEffort(''), 'medium');
+  assert.equal(normalizeReviewerEffort('turbo'), 'medium');
+  assert.equal(normalizeReviewerEffort(42), 'medium');
+  assert.equal(normalizeReviewerEffort(' LOW '), 'low');
+  assert.equal(normalizeReviewerEffort('High'), 'high');
+  assert.equal(normalizeReviewerEffort('xhigh'), 'high');
+  assert.equal(normalizeReviewerEffort('max'), 'high');
+
+  // Older/omitted sol_verification.effort payloads remain valid; invalid values still fail
+  assert.equal(
+    isValidAstraTurnOutput({
+      mode: 'delegate_to_helium',
+      chat_response: 'ok',
+      delegation: {
+        task_title: 'Omitted effort',
+        helium_instructions: { objective: 'x', target_files: [], invariants_to_preserve: [], verification_commands: [] },
+        sol_verification: { must_verify: [], summary_instructions: 's' },
+      },
+    }),
+    true
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-reviewer-effort-'));
+  const store = new TelemetryStore(tmpDir);
+  let configuredReviewerEffort: any = 'invalid-value';
+  const astraInputs: string[] = [];
+  const astraEfforts: Array<string | undefined> = [];
+  const heliumModels: string[] = [];
+  const reviewCalls: Array<{ model: string; resumeConversationId?: string | null }> = [];
+  let reviewPass = 0;
+
+  const catalog: DiscoveredModel[] = [
+    { id: 'gemini-helium-high', displayName: 'Gemini Helium (High)', provider: 'antigravity', isDefault: true },
+    { id: 'claude-sonnet-5-5-low', displayName: 'Claude Sonnet 5.5 (Low)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-low', displayName: 'Gemini Neon (Low)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon (Medium)', provider: 'antigravity' },
+    { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)', provider: 'antigravity' },
+  ];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: true,
+      planType: 'plus',
+      primaryUsedPct: 20,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: null,
+      secondaryUsedPct: 20,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: null,
+    }),
+    readAntigravityUsage: async () => [
+      { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 }, { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 }] },
+      { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 }, { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 }] },
+    ],
+  });
+
+  const orch = new AgentBridgeOrchestrator({
+    codex: {
+      async listModels() { return []; },
+      async startThread() { return 'astra-t'; },
+      async runTurn<T>(opts: any) {
+        astraInputs.push(String(opts.text));
+        astraEfforts.push(opts.effort);
+        const out: AstraTurnOutput = {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating.',
+          delegation: {
+            task_title: 'Test effort override',
+            review_needed: true,
+            review_reason: 'Standard feature.',
+            helium_instructions: {
+              objective: 'Edit x.ts',
+              target_files: ['src/x.ts'],
+              invariants_to_preserve: [],
+              verification_commands: ['npm test'],
+            },
+            // Astra asks for high — MUST be overridden by configuredReviewerEffort!
+            sol_verification: { effort: 'high', must_verify: ['x'], summary_instructions: 'sum' },
+          },
+        };
+        return { turnId: 'ta', rawText: '', parsed: out as T, durationMs: 5 };
+      },
+      dispose() {},
+    },
+    helium: {
+      async listModels() { return catalog; },
+      async runHelium(opts) {
+        heliumModels.push(opts.model);
+        return { conversationId: 'h1', status: 'SUCCESS', responseText: 'Done.', durationSeconds: 1, stepsSummary: [] };
+      },
+      async runReview<T>(opts: any) {
+        reviewCalls.push({ model: opts.model, resumeConversationId: opts.resumeConversationId });
+        if (!opts.jsonSchema) {
+          return { conversationId: 'fu-1', rawText: 'Follow-up answer.', parsed: 'Follow-up answer.' as T, durationSeconds: 0.2, totalTokens: 10 };
+        }
+        reviewPass += 1;
+        const v: SolVerdictOutput =
+          reviewPass === 1
+            ? {
+                approved: false,
+                max_gravity: 'medium',
+                final_user_response: null,
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: 'Fix edge case',
+                issues: [{ id: 'I1', gravity: 'medium', category: 'task_inconsistency', subcategory: 'logic_bug', file: 'src/x.ts', start_line: 1, end_line: 1, why_it_matters: 'Edge case', suggested_fix: 'Handle null' }],
+              }
+            : {
+                approved: true,
+                max_gravity: 'none',
+                final_user_response: 'Approved after fix.',
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: null,
+                issues: [],
+              };
+        return { conversationId: `rev-${reviewPass}`, rawText: '', parsed: v as T, durationSeconds: 0.5, totalTokens: 20 };
+      },
+    },
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'high', // Independent Astra planning effort stays 'high'
+      heliumModel: 'gemini-helium-high', // Independent Helium model stays untouched
+      reviewPassEnabled: true,
+      reviewerEffort: configuredReviewerEffort,
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: catalog }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/x.ts'], statusShort: '', diffText: '+x', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  try {
+    await usageManager.getQuotaSnapshot(true);
+    // Invalid setting normalizes to 'medium' in preview routing
+    const preview = orch.getStateSnapshot().previewRouting;
+    assert.equal(preview?.modelId, 'claude-sonnet-5-5-medium');
+    assert.equal(preview?.effort, 'medium');
+
+    // Run initial turn -> overrides Astra's 'high' proposal with normalized 'medium'
+    await orch.handleUserPrompt('Implement x', tmpDir);
+    assert.equal(astraEfforts[0], 'high', 'Astra planning effort stays independent at high');
+    assert.ok(astraInputs[0].includes('Configured reviewer thinking effort is "medium"'));
+    assert.deepEqual(heliumModels, ['gemini-helium-high']);
+    assert.equal(reviewCalls[0].model, 'claude-sonnet-5-5-medium');
+
+    const tl1 = orch.getStateSnapshot().timeline;
+    const planEntry = tl1.find((e) => e.kind === 'plan_handoff')!;
+    const rejectEntry = tl1.find((e) => e.kind === 'sol_rejected')!;
+    assert.equal(planEntry.effort, 'medium');
+    assert.ok(planEntry.markdown.includes('(effort: `medium`)'));
+    assert.equal(rejectEntry.effort, 'medium');
+
+    // Change setting to 'low' before follow-up -> switches to sonnet-low without bogus quota fallback text
+    configuredReviewerEffort = 'low';
+    await orch.handleIntervention('sol', 'Explain more');
+    assert.equal(reviewCalls[1].model, 'claude-sonnet-5-5-low');
+    assert.equal(reviewCalls[1].resumeConversationId, null);
+    const switchNotice = orch.getStateSnapshot().timeline.find((e) => e.role === 'system' && e.markdown.includes('Reviewer follow-up updated'));
+    assert.ok(switchNotice, 'must note follow-up switched model to match configured effort');
+
+    // Revision review also picks up updated setting ('low')
+    await orch.handleIntervention('helium', 'Apply fix');
+    assert.equal(reviewCalls[2].model, 'claude-sonnet-5-5-low');
+    const approvedEntry = orch.getStateSnapshot().timeline.find((e) => e.kind === 'sol_approved')!;
+    assert.equal(approvedEntry.effort, 'low');
+
+    // Telemetry records effective effort ('medium', 'low'), not Astra's 'high'
+    const summary = await store.getSummary();
+    assert.deepEqual(
+      summary.recentRoutingDecisions.map((d) => d.effort).sort(),
+      ['low', 'medium']
+    );
+    assert.equal(summary.recentSuccessfulPrompts[0].solEffort, 'medium');
+    assert.equal(
+      formatReviewerEffortLabel({ effort: 'low', requestedEffort: 'medium', effortMode: 'downgraded', modelId: 'gemini-4-neon-low' }),
+      'low (requested medium)'
+    );
+    assert.equal(
+      getReviewerEffortTelemetryValue({ effort: 'medium', effortMode: 'fixed', modelId: 'gemini-4-neon' }),
+      'fixed'
+    );
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,250 @@
+{
+  "name": "agentbridge",
+  "displayName": "AgentBridge (Astra • Helium • Sonnet/Neon/Sol)",
+  "description": "Seamless multi-agent bridge orchestrating Codex Astra (planning), Antigravity Helium (native coding & tests), and active quota-managed verification across Claude Sonnet, Gemini Neon, and Codex Sol.",
+  "version": "0.6.0",
+  "publisher": "vladlohr",
+  "author": "Vlad Dumitrescu",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "activationEvents": [
+    "onView:agentbridge.sidebarView",
+    "onCommand:agentbridge.openPanel",
+    "onCommand:agentbridge.openUsageMonitor",
+    "onCommand:agentbridge.newSession",
+    "onCommand:agentbridge.exportTelemetry"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentbridge-container",
+          "title": "AgentBridge",
+          "icon": "resources/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentbridge-container": [
+        {
+          "type": "webview",
+          "id": "agentbridge.sidebarView",
+          "name": "Conversation & Verification"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agentbridge.openPanel",
+        "title": "AgentBridge: Focus Conversation",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "agentbridge.openUsageMonitor",
+        "title": "AgentBridge: Open Active Usage & Bottleneck Monitor",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "agentbridge.newSession",
+        "title": "AgentBridge: New Astra Session",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agentbridge.refreshModels",
+        "title": "AgentBridge: Refresh Available Models & Quotas",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agentbridge.exportTelemetry",
+        "title": "AgentBridge: Export Prompt, Session & Usage Logs",
+        "icon": "$(export)"
+      },
+      {
+        "command": "agentbridge.clearDiagnostics",
+        "title": "AgentBridge: Clear Reviewer Editor Squiggles"
+      },
+      {
+        "command": "agentbridge.editPrompt",
+        "title": "AgentBridge: Edit Agent Prompt",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "agentbridge.resetPrompt",
+        "title": "AgentBridge: Reset Agent Prompt to Default"
+      },
+      {
+        "command": "agentbridge.openPromptsFolder",
+        "title": "AgentBridge: Reveal Prompts Folder"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "agentbridge.openUsageMonitor",
+          "when": "view == agentbridge.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agentbridge.newSession",
+          "when": "view == agentbridge.sidebarView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "agentbridge.refreshModels",
+          "when": "view == agentbridge.sidebarView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "agentbridge.exportTelemetry",
+          "when": "view == agentbridge.sidebarView",
+          "group": "navigation@4"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AgentBridge",
+      "properties": {
+        "agentbridge.astraModel": {
+          "type": "string",
+          "default": "gpt-6.3-astra",
+          "description": "Codex model ID used for Astra (main conversation & planner)."
+        },
+        "agentbridge.astraEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "Reasoning effort for Astra planning turns (low, medium, or high; high is the hard ceiling)."
+        },
+        "agentbridge.heliumModel": {
+          "type": "string",
+          "default": "gemini-helium-high",
+          "description": "Antigravity model ID used for Helium (native implementation & testing)."
+        },
+        "agentbridge.reviewPassEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable independent third-pass review. When enabled, Astra may skip review only for small, low-risk changes or one small, isolated feature. When disabled, independent review is always skipped and Helium writes the final user-facing summary."
+        },
+        "agentbridge.reviewerEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "medium",
+          "description": "Thinking/reasoning effort for independent reviewer models (low, medium, or high; default medium). Overrides Astra's proposed review effort across all reviewer families, pins, fallback, follow-ups, revisions, retries, and routing previews. Quota-driven reductions and model capabilities still apply."
+        },
+        "agentbridge.reviewerStrategy": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "sonnet",
+            "neon",
+            "sol"
+          ],
+          "default": "auto",
+          "description": "Active reviewer routing mode. 'auto' follows agentbridge.reviewerPriorityOrder. Pinned choices remain first preference and fall back using agentbridge.reviewerPriorityOrder when unavailable."
+        },
+        "agentbridge.reviewerPriorityOrder": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "sonnet",
+              "neon",
+              "sol"
+            ]
+          },
+          "uniqueItems": true,
+          "minItems": 3,
+          "maxItems": 3,
+          "default": [
+            "sonnet",
+            "neon",
+            "sol"
+          ],
+          "description": "Ordered priority list of reviewer families used by 'auto' routing and as fallback when a pinned reviewer is unavailable. Missing, duplicate, or invalid entries are normalized deterministically to a complete permutation."
+        },
+        "agentbridge.solModel": {
+          "type": "string",
+          "default": "gpt-6.2-sol",
+          "description": "Codex model ID used when Sol is chosen as the reviewer."
+        },
+        "agentbridge.codexSharedReserve5hPct": {
+          "type": "number",
+          "default": 25,
+          "description": "Shared Codex 5-hour remaining % reserve floor where extra conservation kicks in."
+        },
+        "agentbridge.codexSharedReserveWeeklyPct": {
+          "type": "number",
+          "default": 20,
+          "description": "Shared Codex weekly remaining % reserve floor."
+        },
+        "agentbridge.sonnetMin5hPct": {
+          "type": "number",
+          "default": 10,
+          "description": "Minimum Antigravity Claude 5-hour remaining % required before cascading from Sonnet to Neon."
+        },
+        "agentbridge.sonnetMinWeeklyPct": {
+          "type": "number",
+          "default": 15,
+          "description": "Minimum Antigravity Claude weekly remaining % required to use Sonnet as reviewer."
+        },
+        "agentbridge.neonMin5hForHeliumReservePct": {
+          "type": "number",
+          "default": 18,
+          "description": "Minimum Antigravity Gemini 5-hour remaining % reserved for Helium coding before Neon cascades to Sol."
+        },
+        "agentbridge.neonMinWeeklyPct": {
+          "type": "number",
+          "default": 20,
+          "description": "Minimum Antigravity Gemini weekly remaining % required to use Neon as reviewer."
+        },
+        "agentbridge.codexPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the codex CLI binary. Leave empty to auto-discover from the OpenAI VS Code extension or PATH."
+        },
+        "agentbridge.agyPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit path to the Antigravity CLI (agy) binary. Leave empty to auto-discover ~/.gemini/bin/agy or PATH."
+        },
+        "agentbridge.heliumSkipPermissions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Allow headless Helium runs to edit workspace files and execute test suites without blocking on interactive TUI prompts."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.test.js",
+    "package": "node scripts/build.mjs && npx vsce package --no-dependencies --allow-missing-repository"
+  },
+  "dependencies": {
+    "markdown-it": "^15.1.1",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "@types/vscode": "^1.95.0",
+    "@vscode/vsce": "^3.2.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,1877 @@
+import crypto from 'node:crypto';
+import * as vscode from 'vscode';
+
+export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.Uri): string {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  const markdownScriptTag = extensionUri
+    ? `<script nonce="${nonce}" src="${webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'dist', 'markdown.js')).toString()}"></script>`
+    : '';
+
+  return /* html */ `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentBridge</title>
+  <style>
+    :root {
+      --bg: var(--vscode-sideBar-background);
+      --fg: var(--vscode-sideBar-foreground, var(--vscode-foreground));
+      --card-bg: var(--vscode-editorWidget-background, rgba(128,128,128,0.08));
+      --border: var(--vscode-panel-border, rgba(128,128,128,0.25));
+      --muted: var(--vscode-descriptionForeground);
+      --accent: var(--vscode-button-background);
+      --accent-fg: var(--vscode-button-foreground);
+      --accent-hover: var(--vscode-button-hoverBackground);
+      --input-bg: var(--vscode-input-background);
+      --input-fg: var(--vscode-input-foreground);
+      --input-border: var(--vscode-input-border, rgba(128,128,128,0.35));
+      --ok: #2ea043;
+      --warn: #d29922;
+      --high: #f85149;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: var(--vscode-font-family);
+      font-size: var(--vscode-font-size, 13px);
+      color: var(--fg);
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .tabs {
+      display: flex;
+      border-bottom: 1px solid var(--border);
+      background: var(--card-bg);
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      flex: 1;
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 8px 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      text-align: center;
+    }
+
+    .tab-btn.active {
+      color: var(--fg);
+      border-bottom-color: var(--accent);
+    }
+
+    .quota-strip {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 9px;
+      font-size: 10.5px;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+      flex-shrink: 0;
+      background: rgba(128,128,128,0.05);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      background: rgba(128,128,128,0.14);
+      font-size: 10.5px;
+      white-space: nowrap;
+    }
+
+    .monitor-btn {
+      background: rgba(163, 113, 247, 0.2);
+      color: var(--fg);
+      border: 1px solid rgba(163, 113, 247, 0.45);
+      border-radius: 999px;
+      padding: 2px 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .monitor-btn:hover { background: rgba(163, 113, 247, 0.32); }
+
+    .view-pane {
+      display: none;
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+    }
+
+    .view-pane.active {
+      display: flex;
+      flex-direction: column;
+    }
+
+    #timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .empty-state {
+      margin: auto 0;
+      text-align: center;
+      color: var(--muted);
+      padding: 20px 12px;
+      line-height: 1.5;
+    }
+
+    .msg-card {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 9px 11px;
+      background: var(--card-bg);
+      line-height: 1.45;
+      word-break: break-word;
+    }
+
+    .msg-user {
+      background: rgba(56, 139, 253, 0.12);
+      border-color: rgba(56, 139, 253, 0.35);
+    }
+
+    .msg-sol-approved {
+      border-left: 3px solid var(--ok);
+    }
+
+    .msg-sol-rejected {
+      border-left: 3px solid var(--high);
+      background: rgba(248, 81, 73, 0.07);
+    }
+
+    .msg-helium-final {
+      border-left: 3px solid #3fb950;
+    }
+
+    .inactive-section {
+      opacity: 0.52;
+    }
+
+    .priority-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .priority-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--card-bg);
+      font-size: 12px;
+    }
+
+    .priority-rank {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      background: rgba(128,128,128,0.2);
+      font-size: 10.5px;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+
+    .priority-actions {
+      display: flex;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .priority-move-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      min-width: 26px;
+    }
+
+    .msg-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 5px;
+      gap: 6px;
+    }
+
+    .role-badge {
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      font-size: 10px;
+    }
+
+    .role-user { color: #58a6ff; }
+    .role-astra { color: #a371f7; }
+    .role-helium { color: #3fb950; }
+    .role-sol { color: #d29922; }
+
+    details.compact-step {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+      background: rgba(128,128,128,0.05);
+      font-size: 12px;
+    }
+
+    details.compact-step summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 11.5px;
+      color: var(--muted);
+      outline: none;
+    }
+
+    .md-body {
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      min-width: 0;
+    }
+
+    .md-body > :first-child { margin-top: 0; }
+    .md-body > :last-child { margin-bottom: 0; }
+
+    .md-body p {
+      margin: 0 0 0.6em;
+    }
+
+    .md-body h1, .md-body h2, .md-body h3, .md-body h4, .md-body h5, .md-body h6 {
+      margin: 0.75em 0 0.35em;
+      line-height: 1.3;
+      font-weight: 700;
+      color: var(--fg);
+    }
+    .md-body h1 { font-size: 1.25em; border-bottom: 1px solid var(--border); padding-bottom: 0.18em; }
+    .md-body h2 { font-size: 1.14em; border-bottom: 1px solid var(--border); padding-bottom: 0.12em; }
+    .md-body h3 { font-size: 1.06em; }
+    .md-body h4, .md-body h5, .md-body h6 { font-size: 1em; }
+
+    .md-body ul, .md-body ol {
+      margin: 0 0 0.6em;
+      padding-left: 1.4em;
+    }
+    .md-body li {
+      margin: 0.18em 0;
+    }
+    .md-body li > ul, .md-body li > ol {
+      margin: 0.2em 0 0.1em;
+    }
+
+    .md-body blockquote {
+      margin: 0.5em 0;
+      padding: 0.3em 0.75em;
+      border-left: 3px solid var(--vscode-textBlockQuote-border, var(--border));
+      background: var(--vscode-textBlockQuote-background, rgba(128,128,128,0.08));
+      color: var(--muted);
+    }
+    .md-body blockquote > :first-child { margin-top: 0; }
+    .md-body blockquote > :last-child { margin-bottom: 0; }
+
+    .md-body hr {
+      border: none;
+      border-top: 1px solid var(--border);
+      margin: 0.75em 0;
+    }
+
+    .md-body a {
+      color: var(--vscode-textLink-foreground, #3794ff);
+      text-decoration: underline;
+      word-break: break-all;
+    }
+    .md-body a:hover {
+      color: var(--vscode-textLink-activeForeground, #58a6ff);
+    }
+
+    .md-body :not(pre) > code {
+      font-family: var(--vscode-editor-font-family, monospace);
+      background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.18));
+      padding: 1px 4px;
+      border-radius: 3px;
+      font-size: 0.92em;
+    }
+
+    .md-body pre.md-code-block {
+      margin: 0.55em 0;
+      padding: 8px 10px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.14));
+      overflow-x: auto;
+      max-width: 100%;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre;
+    }
+    .md-body pre.md-code-block code {
+      font-family: var(--vscode-editor-font-family, monospace);
+      background: transparent;
+      padding: 0;
+      border-radius: 0;
+      font-size: inherit;
+    }
+
+    .md-table-wrap {
+      margin: 0.55em 0;
+      overflow-x: auto;
+      max-width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+    }
+    .md-table {
+      border-collapse: collapse;
+      width: max-content;
+      min-width: 100%;
+      font-size: 11.5px;
+    }
+    .md-table th, .md-table td {
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border);
+      border-right: 1px solid var(--border);
+      text-align: left;
+      vertical-align: top;
+      white-space: normal;
+      overflow-wrap: break-word;
+    }
+    .md-table th:last-child, .md-table td:last-child {
+      border-right: none;
+    }
+    .md-table tr:last-child td {
+      border-bottom: none;
+    }
+    .md-table th {
+      font-weight: 700;
+      background: rgba(128,128,128,0.14);
+    }
+
+    .md-blocked-img {
+      font-size: 11px;
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    .quota-wait-banner {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 9px 10px;
+      border-top: 2px solid var(--warn);
+      background: rgba(210, 153, 34, 0.12);
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+    .quota-wait-banner.visible { display: flex; }
+    .quota-wait-meta {
+      color: var(--muted);
+      font-size: 11px;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    .status-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 10px;
+      border-top: 1px solid var(--border);
+      background: rgba(56, 139, 253, 0.1);
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+
+    .status-banner.visible { display: flex; }
+
+    .intervention-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      border-top: 2px solid var(--high);
+      background: var(--card-bg);
+      max-height: 54vh;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+
+    .intervention-drawer.visible { display: flex; }
+
+    .issue-item {
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 7px 8px;
+      font-size: 11.5px;
+      background: rgba(128,128,128,0.06);
+    }
+
+    .grav-badge {
+      display: inline-block;
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+    .grav-low { background: rgba(128,128,128,0.25); }
+    .grav-medium { background: rgba(210,153,34,0.25); color: #e3b341; }
+    .grav-high { background: rgba(248,81,73,0.25); color: #ff7b72; }
+    .grav-critical { background: rgba(255,59,48,0.35); color: #ffa198; }
+
+    .link-btn {
+      background: none;
+      border: none;
+      color: var(--vscode-textLink-foreground);
+      cursor: pointer;
+      padding: 0;
+      font-size: 11.5px;
+      text-decoration: underline;
+      font-family: var(--vscode-editor-font-family, monospace);
+    }
+
+    .target-selector {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+
+    .target-pill {
+      flex: 1;
+      padding: 5px 7px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: transparent;
+      color: var(--fg);
+      cursor: pointer;
+    }
+
+    .target-pill.selected {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: var(--accent);
+    }
+
+    .composer {
+      border-top: 1px solid var(--border);
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+
+    textarea {
+      width: 100%;
+      min-height: 58px;
+      max-height: 150px;
+      resize: vertical;
+      background: var(--input-bg);
+      color: var(--input-fg);
+      border: 1px solid var(--input-border);
+      border-radius: 5px;
+      padding: 7px 8px;
+      font-family: inherit;
+      font-size: 12.5px;
+    }
+
+    .btn-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border: none;
+      border-radius: 4px;
+      padding: 5px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn:hover { background: var(--accent-hover); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-secondary {
+      background: rgba(128,128,128,0.2);
+      color: var(--fg);
+    }
+
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .kpi-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      background: var(--card-bg);
+    }
+
+    .kpi-val {
+      font-size: 18px;
+      font-weight: 700;
+      margin-top: 2px;
+    }
+
+    .kpi-lbl {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .section-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--muted);
+      margin: 12px 0 6px;
+    }
+
+    .bar-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      margin-bottom: 5px;
+    }
+
+    .bar-track {
+      flex: 1;
+      height: 7px;
+      background: rgba(128,128,128,0.18);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 4px;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      margin-bottom: 11px;
+    }
+
+    .form-group label {
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    select, input[type="text"] {
+      background: var(--input-bg);
+      color: var(--input-fg);
+      border: 1px solid var(--input-border);
+      border-radius: 4px;
+      padding: 5px 7px;
+      font-size: 12px;
+    }
+
+    .prompt-vault-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      background: var(--card-bg);
+    }
+
+    .session-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 8px;
+      margin-bottom: 8px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--card-bg);
+      font-size: 11.5px;
+    }
+
+    .session-list-drawer {
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 10px;
+      padding: 7px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: rgba(128,128,128,0.06);
+      max-height: 220px;
+      overflow-y: auto;
+    }
+
+    .session-list-drawer.open { display: flex; }
+
+    .session-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--card-bg);
+      cursor: pointer;
+    }
+
+    .session-row.active-session {
+      border-color: var(--accent);
+      background: rgba(56, 139, 253, 0.12);
+    }
+
+    .repo-badge-current {
+      background: rgba(46, 160, 67, 0.22);
+      color: #3fb950;
+      font-weight: 700;
+    }
+
+    .repo-badge-other {
+      background: rgba(210, 153, 34, 0.2);
+      color: #e3b341;
+    }
+  </style>
+</head>
+<body>
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="chat">Conversation</button>
+    <button class="tab-btn" data-tab="analytics">Logs & Stats</button>
+    <button class="tab-btn" data-tab="models">Routing</button>
+    <button class="tab-btn" data-tab="prompts">Prompts</button>
+  </div>
+
+  <div class="quota-strip">
+    <div style="display:flex; gap:4px; flex-wrap:wrap;" id="quotaPills">
+      <span class="pill" id="pillNextReviewer">Reviewer: Auto</span>
+    </div>
+    <button class="monitor-btn" id="openMonitorBtn" title="Pop open full Usage & Bottleneck Monitor">Usage Monitor</button>
+  </div>
+
+  <!-- TAB 1: CONVERSATION -->
+  <div class="view-pane active" id="pane-chat">
+    <div class="session-bar">
+      <div style="display:flex;align-items:center;gap:5px;min-width:0;flex:1;">
+        <button class="btn btn-secondary" id="toggleSessionsBtn" style="padding:2px 7px;font-size:11px;white-space:nowrap;">Chats (0)</button>
+        <span id="activeSessionTitle" style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">New Chat</span>
+        <span class="pill" id="activeSessionRepoBadge" style="display:none;"></span>
+      </div>
+      <button class="btn btn-secondary" id="newChatBtn" style="padding:2px 7px;font-size:11px;white-space:nowrap;" title="Start a fresh Astra chat for this repo">+ New</button>
+    </div>
+    <div class="session-list-drawer" id="sessionListDrawer"></div>
+    <div id="warningsBox"></div>
+    <div id="timeline">
+      <div class="empty-state">
+        <strong>AgentBridge Ready</strong><br/>
+        Talk to <strong>Astra</strong> normally. Coding runs in <strong>Helium</strong>, and verification dynamically routes across <strong>Sonnet -> Neon -> Sol</strong> to preserve your shared Codex quota.
+      </div>
+    </div>
+  </div>
+
+  <!-- WAITING FOR QUOTA BANNER -->
+  <div class="quota-wait-banner" id="quotaWaitBanner">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+      <strong id="quotaWaitTitle" style="color:var(--fg);">Waiting for Quota</strong>
+      <span class="pill" id="quotaWaitBadge">paused</span>
+    </div>
+    <div class="quota-wait-meta" id="quotaWaitReason"></div>
+    <div class="quota-wait-meta" id="quotaWaitTimes"></div>
+    <div class="btn-row" style="justify-content:flex-end;">
+      <button class="btn btn-secondary" id="quotaWaitCancelBtn">Cancel</button>
+      <button class="btn" id="quotaWaitRetryBtn">Retry Now</button>
+    </div>
+  </div>
+
+  <!-- LIVE PROGRESS BANNER -->
+  <div class="status-banner" id="statusBanner">
+    <span id="statusText">Working...</span>
+    <button class="btn btn-secondary" id="cancelBtn">Stop</button>
+  </div>
+
+  <!-- INTERVENTION DRAWER (ON REJECTION) -->
+  <div class="intervention-drawer" id="interventionDrawer">
+    <div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">
+      <strong style="font-size:12px; color:#ff7b72;" id="intHeadline">Reviewer Caught Issues</strong>
+      <button class="btn btn-secondary" id="openFullDiffBtn" style="padding:3px 7px; font-size:11px;">View Git Diff</button>
+    </div>
+    <div id="intIssuesList" style="display:flex; flex-direction:column; gap:6px;"></div>
+
+    <div style="font-size:11px; color:var(--muted); margin-top:2px;">Choose which agent handles this:</div>
+    <div class="target-selector">
+      <button class="target-pill selected" data-target="helium">-> Helium (Fix)</button>
+      <button class="target-pill" data-target="astra">-> Astra (Replan)</button>
+      <button class="target-pill" data-target="sol" id="pillAskReviewer">-> Reviewer (Ask)</button>
+    </div>
+    <textarea id="intInput" placeholder="Optional instructions for selected agent (leave blank for automatic fix request to Helium)..."></textarea>
+    <div class="btn-row">
+      <button class="btn btn-secondary" id="overrideBtn">Override & Accept</button>
+      <button class="btn" id="sendInterventionBtn">Send to Helium</button>
+    </div>
+  </div>
+
+  <!-- MAIN CHAT COMPOSER -->
+  <div class="composer" id="mainComposer">
+    <textarea id="promptInput" placeholder="Ask Astra or request a feature / bugfix... (Ctrl+Enter to send)"></textarea>
+    <div class="btn-row">
+      <span style="font-size:10.5px; color:var(--muted);" id="wsLabel"></span>
+      <button class="btn" id="sendBtn">Send</button>
+    </div>
+  </div>
+
+  <!-- TAB 2: ANALYTICS & SUCCESSFUL PROMPTS -->
+  <div class="view-pane" id="pane-analytics">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <strong>Verification & Quota Telemetry</strong>
+      <div style="display:flex; gap:5px;">
+        <button class="btn btn-secondary" id="openMonitorBtn2" style="padding:3px 8px; font-size:11px;">Popup Monitor</button>
+        <button class="btn btn-secondary" id="exportStatsBtn" style="padding:3px 8px; font-size:11px;">Export</button>
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-lbl">Error Catch Rate</div>
+        <div class="kpi-val" id="kpiCatchRate">0%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">Codex Offloaded</div>
+        <div class="kpi-val" id="kpiOffloaded">0</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">1st-Pass Approval</div>
+        <div class="kpi-val" id="kpiFirstPass">0%</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-lbl">User Override Rate</div>
+        <div class="kpi-val" id="kpiOverrideRate">0%</div>
+      </div>
+    </div>
+    <div style="font-size:11px; color:var(--muted); margin:-4px 0 10px;" id="kpiSkippedReviews">
+      Completed without review: 0 (not counted as approvals)
+    </div>
+
+    <div class="section-title">Caught Issues by Gravity</div>
+    <div id="gravityBars"></div>
+
+    <div class="section-title">Recent Issues Caught</div>
+    <div id="caughtIssuesContainer"></div>
+
+    <div class="section-title">Successful Prompts Vault</div>
+    <input type="text" id="promptSearch" placeholder="Filter successful prompts..." style="margin-bottom:8px;" />
+    <div id="successfulPromptsContainer"></div>
+  </div>
+
+  <!-- TAB 3: ROLE MODELS & STRATEGY -->
+  <div class="view-pane" id="pane-models">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+      <strong>Role & Usage Routing</strong>
+      <button class="btn btn-secondary" id="refreshModelsBtn" style="padding:3px 8px; font-size:11px;">Sync Quotas</button>
+    </div>
+
+    <div class="form-group">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <input type="checkbox" id="chkEnableReviewPass" />
+        <label for="chkEnableReviewPass" style="margin:0; font-weight:600;">Enable review pass</label>
+      </div>
+      <span style="font-size:11px; color:var(--muted); line-height:1.4;">
+        Disabling this always skips independent review, and Helium writes the final user-facing summary. Enabling it lets Astra skip review only for small, low-risk changes or one small, isolated feature.
+      </span>
+    </div>
+
+    <div id="reviewerSettingsSection" aria-disabled="false">
+      <div id="reviewDisabledNotice" style="display:none; font-size:11px; color:var(--muted); margin-bottom:8px; padding:6px 8px; border:1px dashed var(--border); border-radius:5px;">
+        Review pass is disabled. Your reviewer preferences below are preserved and inactive until re-enabled.
+      </div>
+
+      <div class="form-group">
+        <label for="selReviewerStrategy">3. Reviewer Strategy (Active Usage Management)</label>
+        <select id="selReviewerStrategy">
+          <option value="auto" id="optStrategyAuto">Auto: Sonnet -> Neon -> Sol (by priority order)</option>
+          <option value="sonnet">Pin Claude Sonnet 5.5 (Antigravity)</option>
+          <option value="neon">Pin Gemini Neon (Antigravity)</option>
+          <option value="sol">Pin GPT-6.2-Sol (Codex)</option>
+        </select>
+        <span style="font-size:11px; color:var(--muted);">
+          Pinned choices stay first preference; unavailable or exhausted pins fall back using the priority order below.
+        </span>
+        <span style="font-size:11px; color:var(--muted);" id="activeRouteReason"></span>
+      </div>
+
+      <div class="form-group">
+        <label for="selReviewerEffort">Reviewer Thinking Effort</label>
+        <select id="selReviewerEffort">
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high</option>
+        </select>
+        <span style="font-size:11px; color:var(--muted);">
+          Applies to all reviewer families (Sonnet, Neon, Sol) and overrides Astra&apos;s suggested review effort. Quota reductions and model capabilities still apply.
+        </span>
+      </div>
+
+      <div class="form-group">
+        <label>Reviewer Priority Order (Auto &amp; Fallback)</label>
+        <div class="priority-list" id="reviewerPriorityList" role="list" aria-label="Reviewer priority order"></div>
+      </div>
+
+      <div class="form-group">
+        <label for="selSolModel">Codex Fallback Reviewer Model (Sol)</label>
+        <select id="selSolModel"></select>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label for="selAstraModel">1. Astra — Main Conversation & Planner (Codex)</label>
+      <select id="selAstraModel"></select>
+    </div>
+
+    <div class="form-group">
+      <label for="selAstraEffort">Astra Planning Effort</label>
+      <select id="selAstraEffort">
+        <option value="low">low</option>
+        <option value="medium">medium</option>
+        <option value="high">high</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="selHeliumModel">2. Helium — Native Developer Harness (Antigravity)</label>
+      <select id="selHeliumModel"></select>
+    </div>
+
+    <div class="form-group" style="flex-direction:row; align-items:center; gap:8px;">
+      <input type="checkbox" id="chkSkipPerms" />
+      <label for="chkSkipPerms" style="margin:0; font-weight:normal;">Auto-approve Helium workspace edits & tests</label>
+    </div>
+
+    <button class="btn" id="openMonitorBtn3" style="margin-top:4px;">Open Full Usage & Bottleneck Monitor</button>
+  </div>
+
+  <!-- TAB 4: AGENT PROMPTS & MEMORY -->
+  <div class="view-pane" id="pane-prompts">
+    <strong style="margin-bottom:6px;">Agent System Prompts</strong>
+    <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.45;">
+      Each agent gets its own prompt file. Edit it and save (Ctrl+S); it applies from the next run.
+      <strong>Astra</strong> only picks up changes when a new session starts.
+      The JSON output format (plan / verdict fields) is enforced separately, so editing the text can't break the handoff.
+    </div>
+    <div id="promptList" style="display:flex;flex-direction:column;gap:6px;"></div>
+
+    <div class="section-title">Current Memory State</div>
+    <div id="memoryBox" style="font-size:11.5px;line-height:1.55;"></div>
+  </div>
+
+  ${markdownScriptTag}
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+
+    let latestState = null;
+    let latestTelemetry = null;
+    let selectedTarget = 'helium';
+
+    // Per-session disclosure state keyed by sessionId -> Map<entryKey+kind, boolean>
+    const disclosureStateBySession = new Map();
+    let lastRenderedSessionId = null;
+    let lastRenderedEntrySignatures = new Map();
+    let isHydratingDisclosures = false;
+    const BOTTOM_FOLLOW_THRESHOLD_PX = 24;
+
+    function makeDisclosureKey(sessionId, entryId, kind) {
+      return JSON.stringify([String(sessionId || ''), String(entryId || ''), String(kind || '')]);
+    }
+
+    function getSessionDisclosureMap(sessionId) {
+      const sid = String(sessionId || '');
+      let map = disclosureStateBySession.get(sid);
+      if (!map) {
+        map = new Map();
+        disclosureStateBySession.set(sid, map);
+      }
+      return map;
+    }
+
+    function getDisclosureOpen(sessionId, entryId, kind, defaultOpen = false) {
+      if (!entryId) return defaultOpen;
+      const map = disclosureStateBySession.get(String(sessionId || ''));
+      if (!map) return defaultOpen;
+      const key = makeDisclosureKey(sessionId, entryId, kind);
+      return map.has(key) ? Boolean(map.get(key)) : defaultOpen;
+    }
+
+    function setDisclosureOpen(sessionId, entryId, kind, isOpen) {
+      if (!entryId) return;
+      const map = getSessionDisclosureMap(sessionId);
+      const key = makeDisclosureKey(sessionId, entryId, kind);
+      map.set(key, Boolean(isOpen));
+    }
+
+    function getTimelineEntryKey(item, index) {
+      if (item && item.id !== undefined && item.id !== null && String(item.id) !== '') {
+        return String(item.id);
+      }
+      return 'idx:' + String(index);
+    }
+
+    function computeTimelineEntrySignature(item) {
+      return JSON.stringify([
+        item.role || '',
+        item.kind || '',
+        item.title || '',
+        item.model || '',
+        item.reviewerLabel || '',
+        item.routingReason || '',
+        item.effort || '',
+        item.markdown || '',
+        item.docsUpdated || null,
+        item.optionalNotes || null,
+        Boolean(item.reviewSkipped),
+        item.reviewSkipSource || '',
+        item.reviewSkipReason || '',
+      ]);
+    }
+
+    function buildTimelineEntryHtml(item, sessionId, entryKey) {
+      const sidAttr = escapeHtml(sessionId);
+      const eidAttr = escapeHtml(entryKey);
+
+      if (item.kind === 'plan_handoff' || item.kind === 'helium_report') {
+        const badge = item.role === 'astra'
+          ? 'Astra Plan -> Helium (' + escapeHtml(item.model || 'astra') + ' • ' + (item.reviewSkipped ? 'review off' : 'review effort: ' + escapeHtml(item.effort || 'medium')) + ')'
+          : escapeHtml(item.title || 'Helium Execution');
+        const stepOpen = getDisclosureOpen(sessionId, entryKey, 'step', false) ? ' open' : '';
+        return '<details class="compact-step"' + stepOpen +
+          ' data-timeline-key="' + eidAttr + '"' +
+          ' data-session-id="' + sidAttr + '"' +
+          ' data-entry-id="' + eidAttr + '"' +
+          ' data-disclosure-kind="step">' +
+          '<summary>' + badge + '</summary>' +
+          '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown) + '</div></details>';
+      }
+
+      const cls = item.role === 'user'
+        ? 'msg-card msg-user'
+        : item.kind === 'sol_approved'
+          ? 'msg-card msg-sol-approved'
+          : item.kind === 'sol_rejected'
+            ? 'msg-card msg-sol-rejected'
+            : item.kind === 'helium_final'
+              ? 'msg-card msg-helium-final'
+              : 'msg-card';
+
+      const who = item.reviewerLabel || item.model || item.role.toUpperCase();
+      const skipSourceLabel = item.reviewSkipSource === 'setting' ? 'setting disabled' : 'Astra decision';
+      const roleLabel = item.kind === 'sol_approved'
+        ? 'Verified by ' + who
+        : item.kind === 'sol_rejected'
+          ? 'Flagged by ' + who
+          : item.kind === 'helium_final'
+            ? 'HELIUM' + (item.model ? ' (' + item.model + ')' : '') + ' • Review skipped (' + (item.reviewSkipSource === 'setting' ? 'setting' : 'Astra') + ')'
+            : item.role.toUpperCase() + (item.model && item.role !== 'user' && item.role !== 'system' ? ' (' + item.model + ')' : '');
+
+      const metaRight = item.effort ? 'effort: ' + item.effort : '';
+
+      let footerHtml = '';
+      if (item.kind === 'helium_final' && item.reviewSkipped) {
+        footerHtml += '<div style="margin-top:7px;padding-top:5px;border-top:1px solid var(--border);font-size:10.5px;color:var(--muted);">' +
+          '<strong>No independent review</strong> (' + escapeHtml(skipSourceLabel) + ')' +
+          (item.reviewSkipReason ? ': ' + escapeHtml(item.reviewSkipReason) : '') +
+          '</div>';
+      }
+      if (item.docsUpdated && item.docsUpdated.length > 0) {
+        footerHtml += '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border);font-size:11px;">' +
+          '<div style="font-weight:700;color:var(--muted);margin-bottom:4px;">Docs Updated (' + item.docsUpdated.length + ')</div>' +
+          item.docsUpdated.map((d) =>
+            '<div style="margin-bottom:3px;display:flex;justify-content:space-between;gap:6px;align-items:baseline;">' +
+              '<span><button class="link-btn doc-jump-btn" data-file="' + escapeHtml(d.file) + '">' + escapeHtml(d.file) + '</button> — ' + renderInlineMarkdown(d.summary) + '</span>' +
+              '<span class="pill">' + (d.location_source === 'agents_md' ? 'per AGENTS.md' : 'inferred') + '</span>' +
+            '</div>'
+          ).join('') +
+          '</div>';
+      }
+      if (item.routingReason) {
+        const routingOpen = getDisclosureOpen(sessionId, entryKey, 'routing', false) ? ' open' : '';
+        footerHtml += '<details' + routingOpen +
+          ' data-session-id="' + sidAttr + '"' +
+          ' data-entry-id="' + eidAttr + '"' +
+          ' data-disclosure-kind="routing"' +
+          ' style="margin-top:6px;font-size:10.5px;color:var(--muted);"><summary>Usage routing reason</summary><div style="margin-top:3px;">' + escapeHtml(item.routingReason) + '</div></details>';
+      }
+      if (item.optionalNotes && item.optionalNotes.length > 0) {
+        const notesOpen = getDisclosureOpen(sessionId, entryKey, 'notes', false) ? ' open' : '';
+        footerHtml += '<details' + notesOpen +
+          ' data-session-id="' + sidAttr + '"' +
+          ' data-entry-id="' + eidAttr + '"' +
+          ' data-disclosure-kind="notes"' +
+          ' style="margin-top:5px;font-size:11px;color:var(--muted);"><summary>' +
+          item.optionalNotes.length + ' optional non-blocking note(s)</summary><ul style="margin:4px 0 0 16px;padding:0;">' +
+          item.optionalNotes.map((n) => '<li>' + renderInlineMarkdown(n) + '</li>').join('') +
+          '</ul></details>';
+      }
+
+      return '<div class="' + cls + '" data-timeline-key="' + eidAttr + '">' +
+        '<div class="msg-header"><span class="role-badge role-' + escapeHtml(item.role) + '">' + escapeHtml(roleLabel) + '</span>' +
+        '<span>' + escapeHtml(metaRight) + '</span></div>' +
+        '<div class="md-body">' + renderMarkdown(item.markdown) + '</div>' +
+        footerHtml +
+        '</div>';
+    }
+
+    function wireTimelineEntryInteractions(entryEl, sessionId, entryKey) {
+      if (!entryEl) return;
+      entryEl.querySelectorAll('.doc-jump-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          vscode.postMessage({
+            type: 'openFileLine',
+            file: btn.getAttribute('data-file'),
+            line: 1,
+          });
+        });
+      });
+
+      const detailsEls = [];
+      if (typeof entryEl.matches === 'function' && entryEl.matches('details[data-disclosure-kind]')) {
+        detailsEls.push(entryEl);
+      } else if (entryEl.tagName === 'DETAILS' && entryEl.getAttribute('data-disclosure-kind')) {
+        detailsEls.push(entryEl);
+      }
+      entryEl.querySelectorAll('details[data-entry-id][data-disclosure-kind]').forEach((d) => {
+        if (!detailsEls.includes(d)) detailsEls.push(d);
+      });
+
+      isHydratingDisclosures = true;
+      try {
+        detailsEls.forEach((d) => {
+          const kind = d.getAttribute('data-disclosure-kind');
+          const eid = d.getAttribute('data-entry-id') || entryKey;
+          d.open = getDisclosureOpen(sessionId, eid, kind, false);
+          d.addEventListener('toggle', () => {
+            if (isHydratingDisclosures) return;
+            setDisclosureOpen(
+              d.getAttribute('data-session-id') || sessionId,
+              d.getAttribute('data-entry-id') || eid,
+              kind,
+              Boolean(d.open)
+            );
+          });
+        });
+      } finally {
+        isHydratingDisclosures = false;
+      }
+    }
+
+    function createTimelineEntryElement(item, sessionId, entryKey) {
+      const container = document.createElement('div');
+      container.innerHTML = buildTimelineEntryHtml(item, sessionId, entryKey);
+      const el = container.firstElementChild;
+      if (!el) return null;
+      el.setAttribute('data-timeline-key', entryKey);
+      wireTimelineEntryInteractions(el, sessionId, entryKey);
+      return el;
+    }
+
+    function renderTimeline(orchestrator) {
+      const tl = document.getElementById('timeline');
+      const scrollEl = document.getElementById('pane-chat') || tl;
+      const sessionId = String(orchestrator.sessionId || '');
+      const entries = Array.isArray(orchestrator.timeline) ? orchestrator.timeline : [];
+
+      const isFirstRender = lastRenderedSessionId === null;
+      const sessionChanged = !isFirstRender && lastRenderedSessionId !== sessionId;
+
+      // Capture current .open state from live DOM nodes for this session before any updates
+      if (!isFirstRender && !sessionChanged) {
+        tl.querySelectorAll('details[data-entry-id][data-disclosure-kind]').forEach((d) => {
+          const sid = d.getAttribute('data-session-id');
+          const eid = d.getAttribute('data-entry-id');
+          const kind = d.getAttribute('data-disclosure-kind');
+          if (sid === sessionId && eid && kind) {
+            setDisclosureOpen(sid, eid, kind, Boolean(d.open));
+          }
+        });
+      }
+
+      const distanceFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+      const shouldAutoFollow =
+        isFirstRender || sessionChanged || distanceFromBottom <= BOTTOM_FOLLOW_THRESHOLD_PX;
+
+      if (entries.length === 0) {
+        const hasEmptyOnly =
+          tl.children &&
+          tl.children.length === 1 &&
+          tl.firstElementChild &&
+          tl.firstElementChild.classList &&
+          tl.firstElementChild.classList.contains('empty-state');
+        if (!hasEmptyOnly || sessionChanged) {
+          tl.innerHTML = '<div class="empty-state"><strong>AgentBridge Ready</strong><br/>Talk to <strong>Astra</strong> normally. Coding runs in <strong>Helium</strong>, and verification auto-routes across <strong>Sonnet -> Neon -> Sol</strong> to conserve shared Codex usage.</div>';
+          lastRenderedEntrySignatures = new Map();
+        }
+        lastRenderedSessionId = sessionId;
+        return;
+      }
+
+      // If switching sessions, discard prior session DOM & signatures so expansion state cannot leak
+      if (sessionChanged) {
+        tl.innerHTML = '';
+        lastRenderedEntrySignatures = new Map();
+      } else {
+        // Remove empty-state placeholder if transitioning from empty -> populated
+        const existingEmpty = tl.querySelector ? tl.querySelector('.empty-state') : null;
+        if (existingEmpty && existingEmpty.parentNode === tl) {
+          tl.removeChild(existingEmpty);
+        }
+      }
+
+      const existingNodesByKey = new Map();
+      Array.from(tl.children || []).forEach((child) => {
+        const k = child.getAttribute && child.getAttribute('data-timeline-key');
+        if (k) existingNodesByKey.set(k, child);
+      });
+
+      const nextSignatures = new Map();
+      const desiredNodes = [];
+      let domChanged = sessionChanged;
+
+      for (let i = 0; i < entries.length; i++) {
+        const item = entries[i];
+        const key = getTimelineEntryKey(item, i);
+        const sig = computeTimelineEntrySignature(item);
+        nextSignatures.set(key, sig);
+
+        const existingNode = existingNodesByKey.get(key);
+        const prevSig = lastRenderedEntrySignatures.get(key);
+
+        if (existingNode && prevSig === sig) {
+          desiredNodes.push(existingNode);
+          existingNodesByKey.delete(key);
+        } else {
+          const newNode = createTimelineEntryElement(item, sessionId, key);
+          if (newNode) {
+            if (existingNode) {
+              tl.replaceChild(newNode, existingNode);
+              existingNodesByKey.delete(key);
+            }
+            desiredNodes.push(newNode);
+            domChanged = true;
+          }
+        }
+      }
+
+      // Remove any stale nodes no longer present in entries
+      existingNodesByKey.forEach((staleNode) => {
+        if (staleNode.parentNode === tl) {
+          tl.removeChild(staleNode);
+          domChanged = true;
+        }
+      });
+
+      // Ensure exact DOM ordering without detaching already-ordered unchanged nodes
+      for (let i = 0; i < desiredNodes.length; i++) {
+        const desired = desiredNodes[i];
+        const currentAtIndex = tl.children[i];
+        if (currentAtIndex !== desired) {
+          tl.insertBefore(desired, currentAtIndex || null);
+          domChanged = true;
+        }
+      }
+
+      lastRenderedEntrySignatures = nextSignatures;
+      lastRenderedSessionId = sessionId;
+
+      if (domChanged && shouldAutoFollow) {
+        scrollEl.scrollTop = scrollEl.scrollHeight;
+      }
+    }
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.getAttribute('data-tab');
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.view-pane').forEach((p) => p.classList.toggle('active', p.id === 'pane-' + tab));
+        const isChat = tab === 'chat';
+        document.getElementById('mainComposer').style.display = isChat ? 'flex' : 'none';
+        updateInterventionVisibility(isChat);
+        if (tab === 'analytics') {
+          vscode.postMessage({ type: 'refreshTelemetry' });
+        }
+      });
+    });
+
+    ['openMonitorBtn', 'openMonitorBtn2', 'openMonitorBtn3'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        vscode.postMessage({ type: 'openUsageMonitor' });
+      });
+    });
+
+    function escapeHtml(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function renderMarkdown(str) {
+      const text = String(str || '');
+      const renderer = globalThis.AgentBridgeMarkdown;
+      if (renderer && typeof renderer.renderSafeMarkdown === 'function') {
+        return renderer.renderSafeMarkdown(text);
+      }
+      return escapeHtml(text).replace(/\\n/g, '<br/>');
+    }
+
+    function renderInlineMarkdown(str) {
+      const text = String(str || '');
+      const renderer = globalThis.AgentBridgeMarkdown;
+      if (renderer && typeof renderer.renderSafeInlineMarkdown === 'function') {
+        return renderer.renderSafeInlineMarkdown(text);
+      }
+      return escapeHtml(text);
+    }
+
+    function formatShortDateTime(iso) {
+      if (!iso) return 'unknown';
+      const ms = Date.parse(iso);
+      if (!Number.isFinite(ms)) return String(iso);
+      return new Date(ms).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    function updateInterventionVisibility(isChatTabActive) {
+      const drawer = document.getElementById('interventionDrawer');
+      const onChat = isChatTabActive !== undefined
+        ? isChatTabActive
+        : document.getElementById('pane-chat').classList.contains('active');
+      const show = onChat && latestState?.orchestrator?.phase === 'awaiting_intervention' && latestState?.orchestrator?.activeTask;
+      drawer.classList.toggle('visible', Boolean(show));
+    }
+
+    document.querySelectorAll('.target-pill').forEach((pill) => {
+      pill.addEventListener('click', () => {
+        selectedTarget = pill.getAttribute('data-target');
+        document.querySelectorAll('.target-pill').forEach((p) => p.classList.toggle('selected', p === pill));
+        const reviewerShort = latestState?.orchestrator?.activeTask?.reviewerFamily
+          ? latestState.orchestrator.activeTask.reviewerFamily.toUpperCase()
+          : 'Reviewer';
+        const labels = {
+          helium: 'Send to Helium',
+          astra: 'Send to Astra',
+          sol: 'Ask ' + reviewerShort,
+        };
+        document.getElementById('sendInterventionBtn').textContent = labels[selectedTarget] || 'Send';
+      });
+    });
+
+    document.getElementById('sendBtn').addEventListener('click', () => {
+      const input = document.getElementById('promptInput');
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      vscode.postMessage({ type: 'sendPrompt', text });
+    });
+
+    document.getElementById('promptInput').addEventListener('keydown', (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        document.getElementById('sendBtn').click();
+      }
+    });
+
+    document.getElementById('cancelBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'cancelRun' });
+    });
+
+    document.getElementById('quotaWaitCancelBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'cancelRun' });
+    });
+
+    document.getElementById('quotaWaitRetryBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'retryQuotaNow' });
+    });
+
+    document.getElementById('toggleSessionsBtn').addEventListener('click', () => {
+      const drawer = document.getElementById('sessionListDrawer');
+      drawer.classList.toggle('open');
+      if (drawer.classList.contains('open')) {
+        vscode.postMessage({ type: 'refreshCodexThreads' });
+      }
+    });
+
+    document.getElementById('newChatBtn').addEventListener('click', () => {
+      document.getElementById('sessionListDrawer').classList.remove('open');
+      vscode.postMessage({ type: 'newSession' });
+    });
+
+    document.getElementById('sendInterventionBtn').addEventListener('click', () => {
+      const input = document.getElementById('intInput');
+      const text = input.value.trim();
+      input.value = '';
+      vscode.postMessage({ type: 'intervene', target: selectedTarget, text });
+    });
+
+    document.getElementById('overrideBtn').addEventListener('click', () => {
+      const input = document.getElementById('intInput');
+      const text = input.value.trim();
+      input.value = '';
+      vscode.postMessage({ type: 'intervene', target: 'override', text });
+    });
+
+    document.getElementById('openFullDiffBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'openDiff' });
+    });
+
+    document.getElementById('exportStatsBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'exportTelemetry' });
+    });
+
+    document.getElementById('refreshModelsBtn').addEventListener('click', () => {
+      vscode.postMessage({ type: 'refreshModels' });
+    });
+
+    document.getElementById('promptSearch').addEventListener('input', () => {
+      renderTelemetry();
+    });
+
+    const DEFAULT_PRIORITY_ORDER = ['sonnet', 'neon', 'sol'];
+    const REVIEWER_META = {
+      sonnet: { label: 'Claude Sonnet 5.5', short: 'Sonnet', pool: 'Antigravity Claude' },
+      neon: { label: 'Gemini Neon', short: 'Neon', pool: 'Antigravity Gemini' },
+      sol: { label: 'Codex Sol', short: 'Sol', pool: 'Shared Codex' },
+    };
+
+    function normalizePriorityOrder(input) {
+      const out = [];
+      const seen = new Set();
+      if (Array.isArray(input)) {
+        input.forEach((raw) => {
+          const id = String(raw || '').trim().toLowerCase();
+          if (REVIEWER_META[id] && !seen.has(id)) {
+            seen.add(id);
+            out.push(id);
+          }
+        });
+      }
+      DEFAULT_PRIORITY_ORDER.forEach((id) => {
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      });
+      return out;
+    }
+
+    function renderReviewerPriorityList(order, reviewEnabled) {
+      const listEl = document.getElementById('reviewerPriorityList');
+      if (!listEl) return;
+      const normalized = normalizePriorityOrder(order);
+      listEl.innerHTML = normalized.map((id, idx) => {
+        const meta = REVIEWER_META[id];
+        return '<div class="priority-row" role="listitem" data-family="' + escapeHtml(id) + '">' +
+          '<div style="display:flex;align-items:center;gap:7px;min-width:0;">' +
+            '<span class="priority-rank">' + (idx + 1) + '</span>' +
+            '<div style="min-width:0;">' +
+              '<div style="font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escapeHtml(meta.label) + '</div>' +
+              '<div style="font-size:10.5px;color:var(--muted);">' + escapeHtml(meta.pool) + '</div>' +
+            '</div>' +
+          '</div>' +
+          '<div class="priority-actions">' +
+            '<button type="button" class="btn btn-secondary priority-move-btn" data-family="' + escapeHtml(id) + '" data-dir="up" aria-label="Move ' + escapeHtml(meta.label) + ' up" title="Move up">↑</button>' +
+            '<button type="button" class="btn btn-secondary priority-move-btn" data-family="' + escapeHtml(id) + '" data-dir="down" aria-label="Move ' + escapeHtml(meta.label) + ' down" title="Move down">↓</button>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+
+      const buttons = listEl.querySelectorAll('.priority-move-btn');
+      buttons.forEach((btn) => {
+        const fam = btn.getAttribute('data-family');
+        const dir = btn.getAttribute('data-dir');
+        const idx = normalized.indexOf(fam);
+        const atEdge = (dir === 'up' && idx <= 0) || (dir === 'down' && idx >= normalized.length - 1);
+        btn.disabled = !reviewEnabled || atEdge;
+        btn.addEventListener('click', () => {
+          if (btn.disabled) return;
+          const current = normalizePriorityOrder(latestState?.orchestrator?.config?.reviewerPriorityOrder);
+          const pos = current.indexOf(fam);
+          const target = dir === 'up' ? pos - 1 : pos + 1;
+          if (pos === -1 || target < 0 || target >= current.length) return;
+          const next = current.slice();
+          const tmp = next[pos];
+          next[pos] = next[target];
+          next[target] = tmp;
+          vscode.postMessage({ type: 'updateSetting', key: 'reviewerPriorityOrder', value: next });
+        });
+      });
+
+      const autoOpt = document.getElementById('optStrategyAuto');
+      if (autoOpt) {
+        autoOpt.textContent = 'Auto: ' + normalized.map((id) => REVIEWER_META[id].short).join(' -> ') + ' (by priority order)';
+      }
+    }
+
+    const chkEnableReviewEl = document.getElementById('chkEnableReviewPass');
+    if (chkEnableReviewEl) {
+      chkEnableReviewEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'reviewPassEnabled', value: Boolean(e.target.checked) });
+      });
+    }
+    document.getElementById('selReviewerStrategy').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'reviewerStrategy', value: e.target.value });
+    });
+    const selReviewerEffortEl = document.getElementById('selReviewerEffort');
+    if (selReviewerEffortEl) {
+      selReviewerEffortEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'reviewerEffort', value: e.target.value });
+      });
+    }
+    document.getElementById('selAstraModel').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'astraModel', value: e.target.value });
+    });
+    document.getElementById('selAstraEffort').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'astraEffort', value: e.target.value });
+    });
+    document.getElementById('selHeliumModel').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'heliumModel', value: e.target.value });
+    });
+    document.getElementById('selSolModel').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'solModel', value: e.target.value });
+    });
+    document.getElementById('chkSkipPerms').addEventListener('change', (e) => {
+      vscode.postMessage({ type: 'updateSetting', key: 'heliumSkipPermissions', value: e.target.checked });
+    });
+
+    function populateSelect(selectEl, items, currentVal) {
+      const options = [...items];
+      if (currentVal && !options.some((o) => o.id === currentVal)) {
+        options.unshift({ id: currentVal, displayName: currentVal });
+      }
+      selectEl.innerHTML = options
+        .map((m) => '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(m.displayName + ' (' + m.id + ')') + '</option>')
+        .join('');
+      if (currentVal) selectEl.value = currentVal;
+    }
+
+    function normalizeEffortSetting(raw) {
+      if (typeof raw !== 'string') return 'medium';
+      const lower = raw.trim().toLowerCase();
+      if (lower === 'low') return 'low';
+      if (lower === 'medium') return 'medium';
+      if (lower === 'high' || lower === 'xhigh' || lower === 'extra high' || lower === 'extra-high' || lower === 'extra_high' || lower === 'max') return 'high';
+      return 'medium';
+    }
+
+    function formatPreviewEffort(preview) {
+      if (!preview) return '';
+      if (preview.effortMode === 'fixed') return 'fixed';
+      return preview.effort || '';
+    }
+
+    function renderState() {
+      if (!latestState) return;
+      const { orchestrator, workspacePath, startupWarnings, models } = latestState;
+      const cfg = orchestrator.config;
+      const q = orchestrator.quotaSnapshot;
+
+      const reviewEnabled = cfg.reviewPassEnabled !== false;
+      const priorityOrder = normalizePriorityOrder(cfg.reviewerPriorityOrder);
+      const normalizedReviewerEffort = normalizeEffortSetting(cfg.reviewerEffort);
+      const preview = orchestrator.previewRouting;
+
+      const pillsEl = document.getElementById('quotaPills');
+      if (q) {
+        const blocked = new Set((orchestrator.blockedPools || []).map((b) => b.poolId));
+        const previewEffort = formatPreviewEffort(preview);
+        const nextFam = !reviewEnabled
+          ? 'OFF'
+          : preview
+            ? preview.family.toUpperCase() + (previewEffort ? ' (' + previewEffort + ')' : '')
+            : 'WAIT';
+        const pillTag = (label, poolId, pct, title) => {
+          const blockedNote = blocked.has(poolId) ? ' (blocked)' : '';
+          return '<span class="pill" title="' + escapeHtml(title + blockedNote) + '">' + escapeHtml(label + ' ' + Math.round(pct) + '%' + (blocked.has(poolId) ? '!' : '')) + '</span>';
+        };
+        pillsEl.innerHTML =
+          pillTag('Codex', 'codex', q.codex.fiveHour.remainingPct, 'Shared Codex 5h remaining') +
+          pillTag('Sonnet', 'antigravity_claude', q.claude.fiveHour.remainingPct, 'Antigravity Claude/Sonnet 5h remaining') +
+          pillTag('Gemini', 'antigravity_gemini', q.gemini.fiveHour.remainingPct, 'Antigravity Gemini 5h remaining') +
+          '<span class="pill" title="' + escapeHtml(preview && preview.reason ? preview.reason : 'Active Reviewer Selection') + '">Rev: ' + escapeHtml(nextFam) + '</span>';
+      } else {
+        pillsEl.innerHTML = '<span class="pill">Reviewer: ' + escapeHtml(reviewEnabled ? (cfg.reviewerStrategy + ' (' + normalizedReviewerEffort + ')') : 'OFF') + '</span>';
+      }
+
+      document.getElementById('wsLabel').textContent = workspacePath
+        ? workspacePath.split(/[\\\\/]/).pop()
+        : 'No folder open';
+
+      const warnEl = document.getElementById('warningsBox');
+      warnEl.innerHTML = (startupWarnings && startupWarnings.length > 0)
+        ? startupWarnings.map((w) => '<div class="msg-card msg-sol-rejected" style="margin-bottom:8px;font-size:11.5px;">' + escapeHtml(w) + '</div>').join('')
+        : '';
+
+      const enableChk = document.getElementById('chkEnableReviewPass');
+      if (enableChk) enableChk.checked = reviewEnabled;
+      const revSection = document.getElementById('reviewerSettingsSection');
+      if (revSection) {
+        revSection.classList.toggle('inactive-section', !reviewEnabled);
+        revSection.setAttribute('aria-disabled', reviewEnabled ? 'false' : 'true');
+      }
+      const revNotice = document.getElementById('reviewDisabledNotice');
+      if (revNotice) {
+        revNotice.style.display = reviewEnabled ? 'none' : 'block';
+      }
+      const selStrategyEl = document.getElementById('selReviewerStrategy');
+      const selRevEffortEl = document.getElementById('selReviewerEffort');
+      const selSolEl = document.getElementById('selSolModel');
+      selStrategyEl.value = cfg.reviewerStrategy || 'auto';
+      selStrategyEl.disabled = !reviewEnabled;
+      if (selRevEffortEl) {
+        selRevEffortEl.value = normalizedReviewerEffort;
+        selRevEffortEl.disabled = !reviewEnabled;
+      }
+      selSolEl.disabled = !reviewEnabled;
+      document.getElementById('activeRouteReason').textContent = !reviewEnabled
+        ? 'Review pass is disabled. Helium writes the final summary.'
+        : (preview ? preview.reason : '');
+      renderReviewerPriorityList(priorityOrder, reviewEnabled);
+
+      populateSelect(
+        document.getElementById('selAstraModel'),
+        models?.codexModels?.length ? models.codexModels : [{ id: cfg.astraModel, displayName: cfg.astraModel }],
+        cfg.astraModel
+      );
+      populateSelect(
+        document.getElementById('selSolModel'),
+        models?.codexModels?.length ? models.codexModels : [{ id: cfg.solModel, displayName: cfg.solModel }],
+        cfg.solModel
+      );
+      populateSelect(
+        document.getElementById('selHeliumModel'),
+        models?.heliumModels?.length ? models.heliumModels : [{ id: cfg.heliumModel, displayName: cfg.heliumModel }],
+        cfg.heliumModel
+      );
+      const normalizedAstraEffort = normalizeEffortSetting(cfg.astraEffort);
+      document.getElementById('selAstraEffort').value = normalizedAstraEffort;
+      document.getElementById('chkSkipPerms').checked = Boolean(cfg.heliumSkipPermissions);
+
+      const isWaitingQuota = orchestrator.phase === 'waiting_for_quota' && Boolean(orchestrator.quotaWait);
+      const waitBanner = document.getElementById('quotaWaitBanner');
+      waitBanner.classList.toggle('visible', isWaitingQuota);
+      if (isWaitingQuota) {
+        const w = orchestrator.quotaWait;
+        document.getElementById('quotaWaitTitle').textContent = 'Waiting for Quota — ' + (w.affectedAgent || 'Agent');
+        document.getElementById('quotaWaitBadge').textContent = String(w.stage || 'paused').replace(/_/g, ' ');
+        document.getElementById('quotaWaitReason').textContent = w.reason || 'Provider quota exhausted.';
+        const timeParts = ['Next check: ' + formatShortDateTime(w.nextRetryAtIso)];
+        if (w.resetsAtIso) timeParts.push('Provider reset: ' + formatShortDateTime(w.resetsAtIso));
+        if (w.affectedPools && w.affectedPools.length) timeParts.push('Pools: ' + w.affectedPools.join(', '));
+        document.getElementById('quotaWaitTimes').textContent = timeParts.join(' • ');
+      }
+
+      const busy = orchestrator.phase !== 'idle' && orchestrator.phase !== 'awaiting_intervention';
+      document.getElementById('statusBanner').classList.toggle('visible', busy && !isWaitingQuota);
+      document.getElementById('statusText').textContent = orchestrator.liveActivity || orchestrator.phase;
+      document.getElementById('sendBtn').disabled = busy;
+
+      renderTimeline(orchestrator);
+
+      if (orchestrator.activeTask && orchestrator.activeTask.verdict && !orchestrator.activeTask.verdict.approved) {
+        const v = orchestrator.activeTask.verdict;
+        const revFam = (orchestrator.activeTask.reviewerFamily || 'sol').toUpperCase();
+        document.getElementById('pillAskReviewer').textContent = '-> ' + revFam + ' (Ask)';
+        document.getElementById('intHeadline').textContent =
+          '[' + (v.max_gravity || 'high').toUpperCase() + '] ' + (v.rejection_headline || 'Issues caught');
+        const listEl = document.getElementById('intIssuesList');
+        listEl.innerHTML = (v.issues || []).map((iss) => {
+          return '<div class="issue-item">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px;">' +
+            '<span class="grav-badge grav-' + escapeHtml(iss.gravity) + '">' + escapeHtml(iss.gravity) + ' • ' + escapeHtml(iss.subcategory) + '</span>' +
+            '<button class="link-btn file-jump-btn" data-file="' + escapeHtml(iss.file) + '" data-line="' + Number(iss.start_line || 1) + '">' +
+            escapeHtml(iss.file) + ':' + Number(iss.start_line || 1) + '</button></div>' +
+            '<div>' + renderInlineMarkdown(iss.why_it_matters) + '</div>' +
+            '<div style="color:var(--muted);margin-top:3px;"><em>Fix:</em> ' + renderInlineMarkdown(iss.suggested_fix) + '</div>' +
+            '</div>';
+        }).join('');
+
+        listEl.querySelectorAll('.file-jump-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            vscode.postMessage({
+              type: 'openFileLine',
+              file: btn.getAttribute('data-file'),
+              line: Number(btn.getAttribute('data-line') || 1),
+            });
+          });
+        });
+      }
+      updateInterventionVisibility();
+    }
+
+    function renderTelemetry() {
+      if (!latestTelemetry) return;
+      const s = latestTelemetry;
+      document.getElementById('kpiCatchRate').textContent = s.solCatchRatePct + '%';
+      document.getElementById('kpiOffloaded').textContent = String(s.codexReviewsOffloadedCount);
+      document.getElementById('kpiFirstPass').textContent = s.firstPassApprovalRatePct + '%';
+      document.getElementById('kpiOverrideRate').textContent = s.overrideFalsePositivePct + '%';
+      const skippedEl = document.getElementById('kpiSkippedReviews');
+      if (skippedEl) {
+        const totalSkipped = s.completedWithoutReview || 0;
+        const bySet = s.skippedBySetting || 0;
+        const byAstra = s.skippedByAstra || 0;
+        skippedEl.textContent = 'Completed without review: ' + totalSkipped +
+          ' (setting: ' + bySet + ', Astra: ' + byAstra + ' — not counted as approvals)';
+      }
+
+      const maxGravCount = Math.max(
+        1,
+        s.gravityCounts.critical,
+        s.gravityCounts.high,
+        s.gravityCounts.medium,
+        s.gravityCounts.low
+      );
+      const colors = {
+        critical: '#ff3b30',
+        high: '#f85149',
+        medium: '#d29922',
+        low: '#8b949e',
+      };
+      document.getElementById('gravityBars').innerHTML = ['critical', 'high', 'medium', 'low']
+        .map((g) => {
+          const count = s.gravityCounts[g] || 0;
+          const pct = Math.round((count / maxGravCount) * 100);
+          return '<div class="bar-row">' +
+            '<span style="width:62px;text-transform:uppercase;font-size:10.5px;font-weight:600;">' + g + '</span>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + pct + '%;background:' + colors[g] + ';"></div></div>' +
+            '<span style="width:26px;text-align:right;">' + count + '</span></div>';
+        })
+        .join('');
+
+      const issuesEl = document.getElementById('caughtIssuesContainer');
+      if (!s.recentCaughtIssues || s.recentCaughtIssues.length === 0) {
+        issuesEl.innerHTML = '<div style="color:var(--muted);font-size:11.5px;">No issues logged yet.</div>';
+      } else {
+        issuesEl.innerHTML = s.recentCaughtIssues.slice(0, 12).map((iss) => {
+          return '<div class="issue-item" style="margin-bottom:6px;">' +
+            '<div style="display:flex;justify-content:space-between;gap:6px;margin-bottom:3px;">' +
+            '<span class="grav-badge grav-' + escapeHtml(iss.gravity) + '">' + escapeHtml(iss.gravity) + ' • ' + escapeHtml(iss.reviewerModel) + '</span>' +
+            '<span style="font-size:10.5px;color:var(--muted);">' + escapeHtml(iss.file) + ':' + iss.startLine + (iss.userOverrode ? ' (overridden)' : '') + '</span></div>' +
+            '<div>' + renderInlineMarkdown(iss.whyItMatters) + '</div></div>';
+        }).join('');
+      }
+
+      const query = (document.getElementById('promptSearch').value || '').toLowerCase();
+      const filteredPrompts = (s.recentSuccessfulPrompts || []).filter(
+        (p) =>
+          !query ||
+          p.userPrompt.toLowerCase().includes(query) ||
+          p.taskTitle.toLowerCase().includes(query)
+      );
+
+      const promptsEl = document.getElementById('successfulPromptsContainer');
+      if (filteredPrompts.length === 0) {
+        promptsEl.innerHTML = '<div style="color:var(--muted);font-size:11.5px;">No successful prompts archived yet.</div>';
+      } else {
+        promptsEl.innerHTML = filteredPrompts.map((p, idx) => {
+          const badge = p.passedFirstTry ? '1st-Try' : 'Rev ' + p.revisionsNeeded + 'x';
+          return '<div class="prompt-vault-card">' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;">' +
+            '<strong>' + escapeHtml(p.taskTitle) + '</strong>' +
+            '<span class="pill">' + escapeHtml(badge + ' • ' + p.reviewerModel) + '</span></div>' +
+            '<div style="font-size:12px;margin-bottom:6px;">' + renderInlineMarkdown(p.userPrompt) + '</div>' +
+            '<div style="display:flex;justify-content:space-between;align-items:center;">' +
+            '<details style="font-size:11px;color:var(--muted);flex:1;"><summary>View Helium spec & summary</summary>' +
+            '<div style="margin-top:4px;"><strong>Helium objective:</strong> ' + renderInlineMarkdown(p.heliumObjective) + '</div>' +
+            '<div style="margin-top:4px;"><strong>Summary:</strong> ' + renderMarkdown(p.approvedSummary) + '</div></details>' +
+            '<button class="btn btn-secondary reuse-prompt-btn" data-idx="' + idx + '" style="padding:2px 7px;font-size:10.5px;margin-left:6px;">Reuse</button>' +
+            '</div></div>';
+        }).join('');
+
+        promptsEl.querySelectorAll('.reuse-prompt-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const p = filteredPrompts[Number(btn.getAttribute('data-idx'))];
+            if (!p) return;
+            document.querySelector('.tab-btn[data-tab="chat"]').click();
+            document.getElementById('promptInput').value = p.userPrompt;
+            document.getElementById('promptInput').focus();
+          });
+        });
+      }
+    }
+
+    function renderSessionsList() {
+      if (!latestState) return;
+      const sessions = latestState.savedSessions || [];
+      const codexThreads = (latestState.codexThreads || []).filter((t) => !t.alreadyImported);
+      const activeId = latestState.orchestrator.sessionId;
+      const activeTitle = latestState.orchestrator.sessionTitle || 'New Chat';
+      const activeWs = latestState.orchestrator.sessionWorkspacePath || latestState.workspacePath || '';
+      const currentWs = latestState.workspacePath || '';
+
+      document.getElementById('toggleSessionsBtn').textContent = 'Chats (' + sessions.length + (codexThreads.length ? '+' + codexThreads.length : '') + ')';
+      document.getElementById('activeSessionTitle').textContent = activeTitle;
+
+      const repoBadge = document.getElementById('activeSessionRepoBadge');
+      if (activeWs) {
+        const repoName = activeWs.split(/[\\\\/]/).pop() || activeWs;
+        const isCurrent = Boolean(currentWs && activeWs === currentWs);
+        repoBadge.style.display = 'inline-flex';
+        repoBadge.className = 'pill ' + (isCurrent ? 'repo-badge-current' : 'repo-badge-other');
+        repoBadge.textContent = isCurrent ? 'This Repo' : repoName;
+        repoBadge.title = activeWs;
+      } else {
+        repoBadge.style.display = 'none';
+      }
+
+      const drawer = document.getElementById('sessionListDrawer');
+      const parts = [];
+
+      if (sessions.length > 0) {
+        parts.push('<div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--muted);padding:2px 2px 0;">AgentBridge Chats (Auto-Saved)</div>');
+        parts.push(sessions.map((s) => {
+          const isActive = s.sessionId === activeId;
+          const badgeCls = s.isCurrentWorkspace ? 'pill repo-badge-current' : 'pill repo-badge-other';
+          const badgeText = s.isCurrentWorkspace ? (s.workspaceName + ' • This Repo') : s.workspaceName;
+          const when = new Date(s.updatedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+          return '<div class="session-row ' + (isActive ? 'active-session' : '') + '" data-sid="' + escapeHtml(s.sessionId) + '">' +
+            '<div style="min-width:0;flex:1;">' +
+              '<div style="font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escapeHtml(s.title) + '</div>' +
+              '<div style="display:flex;gap:5px;align-items:center;margin-top:3px;flex-wrap:wrap;">' +
+                '<span class="' + badgeCls + '" title="' + escapeHtml(s.workspacePath) + '">' + escapeHtml(badgeText) + '</span>' +
+                '<span style="font-size:10px;color:var(--muted);">' + s.messageCount + ' msgs • ' + escapeHtml(when) + '</span>' +
+              '</div>' +
+            '</div>' +
+            '<button class="btn btn-secondary del-session-btn" data-sid="' + escapeHtml(s.sessionId) + '" style="padding:1px 6px;font-size:11px;" title="Delete saved chat">×</button>' +
+          '</div>';
+        }).join(''));
+      }
+
+      if (codexThreads.length > 0) {
+        parts.push('<div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--muted);padding:6px 2px 0;">Existing Codex Chats (Click to Continue)</div>');
+        parts.push(codexThreads.map((t) => {
+          const badgeCls = t.isCurrentWorkspace ? 'pill repo-badge-current' : 'pill repo-badge-other';
+          const badgeText = t.isCurrentWorkspace ? (t.workspaceName + ' • This Repo') : t.workspaceName;
+          const when = new Date(t.updatedAtIso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+          return '<div class="session-row codex-import-row" data-tid="' + escapeHtml(t.id) + '">' +
+            '<div style="min-width:0;flex:1;">' +
+              '<div style="font-size:11.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escapeHtml(t.title) + '</div>' +
+              '<div style="display:flex;gap:5px;align-items:center;margin-top:3px;flex-wrap:wrap;">' +
+                '<span class="' + badgeCls + '" title="' + escapeHtml(t.cwd) + '">' + escapeHtml(badgeText) + '</span>' +
+                '<span style="font-size:10px;color:var(--muted);">Codex • ' + escapeHtml(when) + '</span>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }).join(''));
+      }
+
+      if (parts.length === 0) {
+        drawer.innerHTML = '<div style="font-size:11px;color:var(--muted);padding:4px;">No chats yet. Start typing or click refresh.</div>';
+        return;
+      }
+
+      drawer.innerHTML = parts.join('');
+
+      drawer.querySelectorAll('.session-row[data-sid]').forEach((row) => {
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('.del-session-btn')) return;
+          drawer.classList.remove('open');
+          vscode.postMessage({ type: 'switchSession', sessionId: row.getAttribute('data-sid') });
+        });
+      });
+
+      drawer.querySelectorAll('.del-session-btn').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          vscode.postMessage({ type: 'deleteSession', sessionId: btn.getAttribute('data-sid') });
+        });
+      });
+
+      drawer.querySelectorAll('.codex-import-row').forEach((row) => {
+        row.addEventListener('click', () => {
+          drawer.classList.remove('open');
+          vscode.postMessage({ type: 'importCodexThread', threadId: row.getAttribute('data-tid') });
+        });
+      });
+    }
+
+    function renderPromptsAndMemory() {
+      if (!latestState) return;
+      const listEl = document.getElementById('promptList');
+      const prompts = latestState.prompts || [];
+      listEl.innerHTML = prompts.map((p) =>
+        '<div class="prompt-vault-card" style="margin-bottom:0;">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">' +
+            '<strong style="font-size:12px;">' + escapeHtml(p.label) + '</strong>' +
+            '<span class="pill">' + (p.customized ? 'customized' : 'default') + '</span>' +
+          '</div>' +
+          '<div style="display:flex;gap:5px;margin-top:6px;">' +
+            '<button class="btn edit-prompt-btn" data-role="' + escapeHtml(p.role) + '" style="padding:3px 9px;font-size:11px;">Edit</button>' +
+            (p.customized ? '<button class="btn btn-secondary reset-prompt-btn" data-role="' + escapeHtml(p.role) + '" style="padding:3px 9px;font-size:11px;">Reset to default</button>' : '') +
+          '</div>' +
+        '</div>'
+      ).join('');
+      listEl.querySelectorAll('.edit-prompt-btn').forEach((b) => b.addEventListener('click', () =>
+        vscode.postMessage({ type: 'editPrompt', role: b.getAttribute('data-role') })));
+      listEl.querySelectorAll('.reset-prompt-btn').forEach((b) => b.addEventListener('click', () =>
+        vscode.postMessage({ type: 'resetPrompt', role: b.getAttribute('data-role') })));
+
+      const m = latestState.orchestrator.memory || {};
+      const row = (k, v) => '<div><span style="color:var(--muted);">' + escapeHtml(k) + ':</span> ' + v + '</div>';
+      document.getElementById('memoryBox').innerHTML =
+        row('Astra thread', m.astraThreadId ? '<code>' + escapeHtml(m.astraThreadId.slice(0, 13)) + '</code> (keeps full chat history)' : 'none yet — starts on first message') +
+        (m.astraPromptStale ? row('Astra prompt', '<strong style="color:#e3b341;">edited — start a New Session to apply</strong>') : '') +
+        row('Pending sync notes for Astra', String(m.pendingAstraSyncNotes || 0)) +
+        row('Helium conversation (current task)', m.heliumConversationId ? '<code>' + escapeHtml(m.heliumConversationId.slice(0, 13)) + '</code>' : 'none') +
+        row('Reviewer conversation (current task)', m.reviewerConversationId ? '<code>' + escapeHtml(String(m.reviewerConversationId).slice(0, 13)) + '</code>' : 'none');
+    }
+
+    window.addEventListener('message', (event) => {
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.type === 'state') {
+        latestState = msg;
+        renderState();
+        renderSessionsList();
+        renderPromptsAndMemory();
+      } else if (msg.type === 'telemetry') {
+        latestTelemetry = msg.summary;
+        renderTelemetry();
+      }
+    });
+
+    vscode.postMessage({ type: 'ready' });
+  </script>
+</body>
+</html>`;
+}
