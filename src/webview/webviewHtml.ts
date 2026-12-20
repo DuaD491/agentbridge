@@ -220,6 +220,83 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       gap: 6px;
     }
 
+    .msg-header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .copy-msg-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.4;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .copy-msg-btn:hover {
+      color: var(--fg);
+      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    }
+
+    .copy-msg-btn:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+      color: var(--fg);
+    }
+
+    .copy-msg-btn:disabled {
+      opacity: 0.65;
+      cursor: default;
+    }
+
+    .copy-msg-btn.copied {
+      color: var(--ok);
+      border-color: var(--ok);
+      background: rgba(46, 160, 67, 0.12);
+    }
+
+    .copy-msg-btn.copy-error {
+      color: var(--high);
+      border-color: var(--high);
+      background: rgba(248, 81, 73, 0.12);
+    }
+
+    .copy-error-note {
+      margin: 0 0 5px;
+      padding: 3px 6px;
+      border-radius: 4px;
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      background: rgba(248, 81, 73, 0.1);
+      color: var(--high);
+      font-size: 10.5px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     .role-badge {
       font-weight: 700;
       text-transform: uppercase;
@@ -231,6 +308,24 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     .role-astra { color: #a371f7; }
     .role-helium { color: #3fb950; }
     .role-sol { color: #d29922; }
+
+    .compact-step-wrap {
+      position: relative;
+    }
+
+    .compact-step-wrap details.compact-step > summary.has-copy-btn {
+      padding-right: 72px;
+    }
+
+    .compact-step-copy-btn {
+      position: absolute;
+      top: 5px;
+      right: 8px;
+    }
+
+    .compact-step-wrap .copy-error-note {
+      margin: 4px 0 0;
+    }
 
     details.compact-step {
       border: 1px solid var(--border);
@@ -696,6 +791,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     </div>
     <div class="session-list-drawer" id="sessionListDrawer"></div>
     <div id="warningsBox"></div>
+    <div id="copyLiveRegion" class="sr-only" aria-live="polite" aria-atomic="true"></div>
     <div id="timeline">
       <div class="empty-state">
         <strong>AgentBridge Ready</strong><br/>
@@ -912,6 +1008,178 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     let isHydratingDisclosures = false;
     const BOTTOM_FOLLOW_THRESHOLD_PX = 24;
 
+    const COPY_FEEDBACK_RESET_MS = 1800;
+    const pendingCopyRequests = new Map();
+    const copyResetTimers = new Map();
+    let copyRequestSeq = 0;
+
+    function makeCopyKey(sessionId, itemId) {
+      return JSON.stringify([String(sessionId || ''), String(itemId || '')]);
+    }
+
+    function clearCopyTimer(sessionId, itemId) {
+      const key = makeCopyKey(sessionId, itemId);
+      const timer = copyResetTimers.get(key);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        copyResetTimers.delete(key);
+      }
+    }
+
+    function clearAllCopyTracking() {
+      copyResetTimers.forEach((timer) => clearTimeout(timer));
+      copyResetTimers.clear();
+      pendingCopyRequests.clear();
+    }
+
+    function announceCopyStatus(text) {
+      const live = document.getElementById('copyLiveRegion');
+      if (live) live.textContent = text;
+    }
+
+    function canCopyTimelineEntry(item, entryId) {
+      return Boolean(
+        entryId &&
+        item &&
+        typeof item.markdown === 'string' &&
+        item.markdown.trim().length > 0
+      );
+    }
+
+    function buildCopyButtonHtml(sessionId, entryId, accessibleLabel, extraClass) {
+      const defaultTitle = 'Copy original Markdown';
+      const defaultAria = 'Copy ' + accessibleLabel + ' Markdown';
+      const cls = 'copy-msg-btn' + (extraClass ? ' ' + extraClass : '');
+      return '<button type="button" class="' + cls + '"' +
+        ' data-session-id="' + escapeHtml(sessionId) + '"' +
+        ' data-entry-id="' + escapeHtml(entryId) + '"' +
+        ' data-copy-state="idle"' +
+        ' data-default-title="' + escapeHtml(defaultTitle) + '"' +
+        ' data-default-aria-label="' + escapeHtml(defaultAria) + '"' +
+        ' title="' + escapeHtml(defaultTitle) + '"' +
+        ' aria-label="' + escapeHtml(defaultAria) + '">Copy</button>';
+    }
+
+    function findLiveCopyButton(sessionId, itemId) {
+      const tl = document.getElementById('timeline');
+      if (!tl || !tl.querySelectorAll) return null;
+      const buttons = tl.querySelectorAll('.copy-msg-btn');
+      for (let i = 0; i < buttons.length; i++) {
+        const b = buttons[i];
+        if (
+          b.getAttribute('data-session-id') === sessionId &&
+          b.getAttribute('data-entry-id') === itemId
+        ) {
+          return b;
+        }
+      }
+      return null;
+    }
+
+    function setCopyButtonIdle(btn) {
+      btn.textContent = 'Copy';
+      btn.disabled = false;
+      btn.setAttribute('data-copy-state', 'idle');
+      btn.classList.remove('copied');
+      btn.classList.remove('copy-error');
+      const defaultTitle = btn.getAttribute('data-default-title') || 'Copy original Markdown';
+      const defaultAria = btn.getAttribute('data-default-aria-label') || 'Copy message Markdown';
+      btn.title = defaultTitle;
+      btn.setAttribute('title', defaultTitle);
+      btn.setAttribute('aria-label', defaultAria);
+    }
+
+    function clearCopyErrorNote(entryEl) {
+      if (!entryEl || !entryEl.querySelector) return;
+      const existing = entryEl.querySelector('.copy-error-note');
+      if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+    }
+
+    function showCopyErrorNote(entryEl, message) {
+      if (!entryEl) return;
+      let note = entryEl.querySelector ? entryEl.querySelector('.copy-error-note') : null;
+      if (!note) {
+        note = document.createElement('div');
+        note.setAttribute('class', 'copy-error-note');
+        note.setAttribute('role', 'alert');
+        const mdBody = entryEl.querySelector ? entryEl.querySelector('.md-body') : null;
+        if (mdBody && mdBody.parentNode === entryEl) {
+          entryEl.insertBefore(note, mdBody);
+        } else {
+          entryEl.appendChild(note);
+        }
+      }
+      note.textContent = 'Copy failed: ' + message;
+    }
+
+    function handleCopyTimelineMessageResult(msg) {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+      const itemId = typeof msg.itemId === 'string' ? msg.itemId : '';
+      if (!requestId) return;
+
+      const pending = pendingCopyRequests.get(requestId);
+      if (!pending) return;
+
+      if (pending.sessionId !== sessionId || pending.itemId !== itemId) return;
+      pendingCopyRequests.delete(requestId);
+      if (lastRenderedSessionId !== sessionId) return;
+
+      const liveBtn = findLiveCopyButton(sessionId, itemId);
+      if (!liveBtn || liveBtn !== pending.buttonEl) return;
+
+      clearCopyTimer(sessionId, itemId);
+
+      if (msg.ok === true) {
+        clearCopyErrorNote(pending.entryEl);
+        liveBtn.textContent = 'Copied';
+        liveBtn.disabled = false;
+        liveBtn.setAttribute('data-copy-state', 'copied');
+        liveBtn.classList.remove('copy-error');
+        liveBtn.classList.add('copied');
+        const copiedTitle = 'Copied original Markdown';
+        const copiedAria = 'Copied message Markdown';
+        liveBtn.title = copiedTitle;
+        liveBtn.setAttribute('title', copiedTitle);
+        liveBtn.setAttribute('aria-label', copiedAria);
+        announceCopyStatus('Copied message Markdown.');
+
+        const timer = setTimeout(() => {
+          copyResetTimers.delete(makeCopyKey(sessionId, itemId));
+          if (lastRenderedSessionId !== sessionId) return;
+          const currentBtn = findLiveCopyButton(sessionId, itemId);
+          if (
+            currentBtn &&
+            currentBtn === liveBtn &&
+            currentBtn.getAttribute('data-copy-state') === 'copied'
+          ) {
+            setCopyButtonIdle(currentBtn);
+          }
+        }, COPY_FEEDBACK_RESET_MS);
+        copyResetTimers.set(makeCopyKey(sessionId, itemId), timer);
+        return;
+      }
+
+      const errText =
+        typeof msg.error === 'string' && msg.error.trim().length > 0
+          ? msg.error.trim()
+          : 'Unable to access clipboard.';
+      liveBtn.textContent = 'Retry';
+      liveBtn.disabled = false;
+      liveBtn.setAttribute('data-copy-state', 'error');
+      liveBtn.classList.remove('copied');
+      liveBtn.classList.add('copy-error');
+      const errTitle = errText + ' — click to retry';
+      const errAria = 'Copy failed: ' + errText + '. Click to retry.';
+      liveBtn.title = errTitle;
+      liveBtn.setAttribute('title', errTitle);
+      liveBtn.setAttribute('aria-label', errAria);
+      showCopyErrorNote(pending.entryEl, errText);
+      announceCopyStatus('Copy failed: ' + errText + ' Click Retry to try again.');
+    }
+
     function makeDisclosureKey(sessionId, entryId, kind) {
       return JSON.stringify([String(sessionId || ''), String(entryId || ''), String(kind || '')]);
     }
@@ -969,19 +1237,32 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     function buildTimelineEntryHtml(item, sessionId, entryKey) {
       const sidAttr = escapeHtml(sessionId);
       const eidAttr = escapeHtml(entryKey);
+      const rawEntryId =
+        item && item.id !== undefined && item.id !== null && String(item.id) !== ''
+          ? String(item.id)
+          : '';
+      const showCopyBtn = canCopyTimelineEntry(item, rawEntryId);
 
       if (item.kind === 'plan_handoff' || item.kind === 'helium_report') {
         const badge = item.role === 'astra'
           ? 'Astra Plan -> Helium (' + escapeHtml(item.model || 'astra') + ' • ' + (item.reviewSkipped ? 'review off' : 'review effort: ' + escapeHtml(item.effort || 'medium')) + ')'
           : escapeHtml(item.title || 'Helium Execution');
+        const stepCopyLabel = item.role === 'astra'
+          ? 'Astra plan'
+          : String(item.title || 'Helium execution pass');
         const stepOpen = getDisclosureOpen(sessionId, entryKey, 'step', false) ? ' open' : '';
-        return '<details class="compact-step"' + stepOpen +
-          ' data-timeline-key="' + eidAttr + '"' +
+        const detailsHtml = '<details class="compact-step"' + stepOpen +
+          (showCopyBtn ? '' : ' data-timeline-key="' + eidAttr + '"') +
           ' data-session-id="' + sidAttr + '"' +
           ' data-entry-id="' + eidAttr + '"' +
           ' data-disclosure-kind="step">' +
-          '<summary>' + badge + '</summary>' +
+          '<summary' + (showCopyBtn ? ' class="has-copy-btn"' : '') + '>' + badge + '</summary>' +
           '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown) + '</div></details>';
+        if (!showCopyBtn) return detailsHtml;
+        return '<div class="compact-step-wrap" data-timeline-key="' + eidAttr + '">' +
+          detailsHtml +
+          buildCopyButtonHtml(sessionId, rawEntryId, stepCopyLabel, 'compact-step-copy-btn') +
+          '</div>';
       }
 
       const cls = item.role === 'user'
@@ -1005,6 +1286,12 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
             : item.role.toUpperCase() + (item.model && item.role !== 'user' && item.role !== 'system' ? ' (' + item.model + ')' : '');
 
       const metaRight = item.effort ? 'effort: ' + item.effort : '';
+      const headerRight = (metaRight || showCopyBtn)
+        ? '<div class="msg-header-actions">' +
+          (metaRight ? '<span>' + escapeHtml(metaRight) + '</span>' : '') +
+          (showCopyBtn ? buildCopyButtonHtml(sessionId, rawEntryId, roleLabel, '') : '') +
+          '</div>'
+        : '';
 
       let footerHtml = '';
       if (item.kind === 'helium_final' && item.reviewSkipped) {
@@ -1046,7 +1333,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 
       return '<div class="' + cls + '" data-timeline-key="' + eidAttr + '">' +
         '<div class="msg-header"><span class="role-badge role-' + escapeHtml(item.role) + '">' + escapeHtml(roleLabel) + '</span>' +
-        '<span>' + escapeHtml(metaRight) + '</span></div>' +
+        headerRight + '</div>' +
         '<div class="md-body">' + renderMarkdown(item.markdown) + '</div>' +
         footerHtml +
         '</div>';
@@ -1054,6 +1341,46 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 
     function wireTimelineEntryInteractions(entryEl, sessionId, entryKey) {
       if (!entryEl) return;
+      entryEl.querySelectorAll('.copy-msg-btn').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (btn.disabled || btn.getAttribute('data-copy-state') === 'pending') return;
+
+          const sid = btn.getAttribute('data-session-id') || sessionId;
+          const itemId = btn.getAttribute('data-entry-id') || '';
+          if (!sid || !itemId) return;
+          if (lastRenderedSessionId !== sid) return;
+
+          clearCopyTimer(sid, itemId);
+          clearCopyErrorNote(entryEl);
+
+          const requestId = 'copy-' + (++copyRequestSeq) + '-' + Date.now();
+          pendingCopyRequests.set(requestId, {
+            sessionId: sid,
+            itemId,
+            buttonEl: btn,
+            entryEl,
+          });
+
+          btn.textContent = 'Copying…';
+          btn.disabled = true;
+          btn.setAttribute('data-copy-state', 'pending');
+          btn.classList.remove('copied');
+          btn.classList.remove('copy-error');
+          const pendingTitle = 'Copying original Markdown…';
+          btn.title = pendingTitle;
+          btn.setAttribute('title', pendingTitle);
+          btn.setAttribute('aria-label', 'Copying message Markdown');
+
+          vscode.postMessage({
+            type: 'copyTimelineMessage',
+            requestId,
+            sessionId: sid,
+            itemId,
+          });
+        });
+      });
+
       entryEl.querySelectorAll('.doc-jump-btn').forEach((btn) => {
         btn.addEventListener('click', () => {
           vscode.postMessage({
@@ -1131,6 +1458,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         isFirstRender || sessionChanged || distanceFromBottom <= BOTTOM_FOLLOW_THRESHOLD_PX;
 
       if (entries.length === 0) {
+        if (sessionChanged) clearAllCopyTracking();
         const hasEmptyOnly =
           tl.children &&
           tl.children.length === 1 &&
@@ -1147,6 +1475,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 
       // If switching sessions, discard prior session DOM & signatures so expansion state cannot leak
       if (sessionChanged) {
+        clearAllCopyTracking();
         tl.innerHTML = '';
         lastRenderedEntrySignatures = new Map();
       } else {
@@ -1867,6 +2196,8 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       } else if (msg.type === 'telemetry') {
         latestTelemetry = msg.summary;
         renderTelemetry();
+      } else if (msg.type === 'copyTimelineMessageResult') {
+        handleCopyTimelineMessageResult(msg);
       }
     });
 

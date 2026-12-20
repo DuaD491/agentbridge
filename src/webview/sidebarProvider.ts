@@ -179,6 +179,56 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     });
   }
 
+  private async handleCopyTimelineMessage(msg: any): Promise<void> {
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+    const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+    const itemId = typeof msg.itemId === 'string' ? msg.itemId : '';
+
+    const postCopyResult = (ok: boolean, error?: string) => {
+      if (!this.view) return;
+      void this.view.webview.postMessage({
+        type: 'copyTimelineMessageResult',
+        requestId,
+        sessionId,
+        itemId,
+        ok,
+        ...(error ? { error } : {}),
+      });
+    };
+
+    if (!requestId || !sessionId || !itemId) {
+      postCopyResult(false, 'Invalid copy request.');
+      return;
+    }
+
+    const snapshot = this.orchestrator.getStateSnapshot();
+    if (String(snapshot.sessionId || '') !== sessionId) {
+      postCopyResult(false, 'Message is from an inactive session.');
+      return;
+    }
+
+    const entry = Array.isArray(snapshot.timeline)
+      ? snapshot.timeline.find((item) => item && String(item.id || '') === itemId)
+      : undefined;
+    if (!entry) {
+      postCopyResult(false, 'Message is no longer available.');
+      return;
+    }
+
+    if (typeof entry.markdown !== 'string' || entry.markdown.trim().length === 0) {
+      postCopyResult(false, 'Message has no Markdown content to copy.');
+      return;
+    }
+
+    try {
+      await vscode.env.clipboard.writeText(entry.markdown);
+      postCopyResult(true);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      postCopyResult(false, detail ? `Clipboard write failed: ${detail}` : 'Clipboard write failed.');
+    }
+  }
+
   private async openWorkspaceGitDiff(workspacePath: string, relFile?: string): Promise<void> {
     try {
       const args = relFile ? ['diff', 'HEAD', '--', relFile] : ['diff', 'HEAD'];
@@ -283,6 +333,10 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
         const ws = this.getActiveWorkspacePath();
         if (!ws) return;
         await this.openWorkspaceGitDiff(ws, msg.file ? String(msg.file) : undefined);
+        break;
+      }
+      case 'copyTimelineMessage': {
+        await this.handleCopyTimelineMessage(msg);
         break;
       }
       case 'refreshTelemetry': {

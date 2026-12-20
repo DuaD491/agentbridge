@@ -37,6 +37,101 @@ VS Code Extension orchestrating a seamless single-conversation coding pipeline a
 6. **Popup Active Usage & Bottleneck Monitor**:
    - Click the live VS Code status bar pill (`Codex % • Sonnet % • Gemini %`) or **Usage Monitor** button in the sidebar to open the full dashboard showing 5h & weekly gauges, reset countdowns, burn-pace ratios, session tracking, bottleneck breakdown, and the dynamic routing audit log.
 
+## Getting Started Tutorial
+
+All screenshots below show AgentBridge **0.6.0** in VS Code with no fabricated UI or results. The submitted demo workspace (`agentbridge-demo`) was prepared with an unsent prompt only; no demo agent run was executed, so no planning, implementation, review, or completion captures are included.
+
+### 1. Install from a VSIX
+
+*(Text only — no screenshot captured for the Extensions menu.)*
+
+1. Open the **Extensions** view in VS Code.
+2. Click the **Views and More Actions (`...`)** menu at the top of the Extensions sidebar and select **Install from VSIX...**.
+3. Choose the AgentBridge `.vsix` package (for example `agentbridge-0.6.0.vsix`), or install from a terminal:
+
+   ```bash
+   code --install-extension agentbridge-0.6.0.vsix
+   ```
+
+4. Ensure the underlying **Codex** and **Antigravity (`agy`)** CLIs are installed and signed in (or set explicit paths in `agentbridge.codexPath` / `agentbridge.agyPath`).
+
+### 2. Open the Sidebar and Start a Conversation
+
+Click the **AgentBridge** icon in the Activity Bar (or run **AgentBridge: Focus Conversation** from the Command Palette). The sidebar opens with four tabs (**Conversation**, **Logs & Stats**, **Routing**, **Prompts**), live quota pills, a preview of the active reviewer, and the **Usage Monitor** button. Click **+ New** when you want a fresh conversation.
+
+![Dark VS Code window with the demo README on the left and the AgentBridge welcome screen, quotas, prompt box, and Send button on the right.](docs/screenshots/03-first-launch.png)
+
+*Open AgentBridge and start a conversation from the sidebar.*
+
+### 3. Configure Routing and Optional Review
+
+Open the **Routing** tab to control whether independent review runs, choose the reviewer strategy and thinking effort, and arrange the reviewer priority order with the Up/Down buttons.
+
+> **Note:** The screenshots below show a **customized** reviewer priority order (**Sonnet → Sol → Neon**). The default order is **Sonnet → Neon → Sol** (`["sonnet", "neon", "sol"]`).
+
+<p>
+  <img src="docs/screenshots/10-reviewer-priority.png" alt="Review pass is enabled, thinking effort is medium, and the configured order is Sonnet, Sol, then Neon, with up and down controls." width="460">
+  <br>
+  <em>Enable review and arrange the reviewers in your preferred order.</em>
+</p>
+
+Scroll further down in **Routing** to select the Codex fallback reviewer model (**Sol**), **Astra** model and planning effort (capped at `high`), **Helium** model, and whether Helium can auto-approve workspace edits and tests.
+
+<p>
+  <img src="docs/screenshots/09a-routing.png" alt="Routing panel with dropdowns for the Codex fallback reviewer, Astra model and planning effort, and Helium model." width="460">
+  <br>
+  <em>Choose models for planning, implementation, and fallback review.</em>
+</p>
+
+### 4. Submit a Request
+
+In the **Conversation** tab, enter your task in the prompt box and press **Send** (or `Ctrl+Enter`). The capture below shows a prepared, **unsent** prompt in the disposable `agentbridge-demo` workspace — it has not been submitted and does not depict a completed run.
+
+<p>
+  <img src="docs/screenshots/04-user-request.png" alt="Unsent prompt asking for a JavaScript task manager, input validation, Node.js tests, a README, and independent review. A blue Send button sits below." width="460">
+  <br>
+  <em>Describe what to build and request an independent review.</em>
+</p>
+
+### 5. What to Expect from the Agent Stages
+
+*(Explanatory overview — no live workflow-stage screenshots are included because no demo run was started.)*
+
+Once you click **Send**, AgentBridge runs the pipeline inside the same conversation:
+
+1. **Astra (Planning)** reads your request and emits a structured handoff containing Helium's implementation spec and whether independent review is needed.
+2. **Helium (Implementation)** applies workspace edits and runs tests through Antigravity's native CLI harness (`agy`).
+3. **Independent Review (Optional)** runs when **Enable review pass** is checked and Astra requests review (or Helium reports broader or riskier changes than planned). AgentBridge selects the first eligible reviewer in your configured order based on live quotas and reserve floors, verifies the implementation and Git delta, and produces the verdict. When review is skipped, Helium writes the final summary directly and the run is tracked separately from approvals.
+4. **Quota Handling & Follow-ups**: If a provider pool hits its quota, AgentBridge fails over to an eligible pool when possible or displays a **Waiting for Quota** banner with retry/cancel controls. Send follow-up messages anytime in the same thread.
+
+### 6. Monitor Usage and Bottlenecks
+
+Click **Usage Monitor** in the sidebar (or click the `Codex % • Sonnet % • Gemini %` status bar pill) to open the dashboard with 5-hour and weekly quota bars, reset countdowns, burn-pace ratios, the detected active bottleneck, and the routing preview for the next review. In the capture below, the session identifier and sync timestamp in the header are obscured with an opaque rectangle; the quota and history figures reflect the environment at capture time, not a demo run.
+
+![Dashboard with quota bars for Codex, Claude, and Gemini, their reset windows, and a bottleneck warning and routing preview above.](docs/screenshots/11-usage-monitor.png)
+
+*See which provider is limiting the workflow and which reviewer is likely to run.*
+
+### 7. Check Analytics
+
+Open **Logs & Stats** to inspect aggregate verification and quota telemetry, including error catch rate, Codex offloaded reviews, first-pass approval rate, user override rate, skipped reviews (counted separately from approvals), and caught issues by severity. Recent issue details and prompt history were cropped out, and the values shown come from prior aggregate usage rather than the unrun demo.
+
+<p>
+  <img src="docs/screenshots/12-analytics.png" alt="Logs and Stats with summary cards for error catch rate, Codex offload, first-pass approval, and overrides, plus a severity bar chart." width="520">
+  <br>
+  <em>Check review outcomes and issue severity at a glance.</em>
+</p>
+
+### 8. Customize Role Prompts
+
+Open **Prompts** to edit or reset each agent's role instruction file (**Astra**, **Helium**, **Sol**, **Sonnet**, **Neon**) independently. Saved changes apply on the next run (**Astra** picks up edits when a new session starts), while the structured JSON handoff contract is enforced separately. Session-memory details were cropped out of this capture.
+
+<p>
+  <img src="docs/screenshots/13-prompts.png" alt="Prompts tab with role cards and Edit buttons for Astra, Helium, Sol, Sonnet, and Neon." width="460">
+  <br>
+  <em>Edit each agent's role instructions independently.</em>
+</p>
+
 ## Testing in an Extension Development Host
 
 Build and verify locally without modifying your installed extension:
@@ -48,3 +143,5 @@ npm run build
 ```
 
 Then open this folder in VS Code and press **F5** (or run `code --extensionDevelopmentPath=.`) to launch an isolated Extension Development Host window for live testing.
+
+Run `npm run package` to build a local VSIX. The illustrated tutorial is available in the repository README. The VSIX contains an edition of the README with that section omitted and excludes the tutorial images.

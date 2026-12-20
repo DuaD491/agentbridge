@@ -318,6 +318,8 @@ function createWebviewHarness() {
 
   const postedMessages: any[] = [];
   const windowListeners = new Map<string, Array<(e: any) => void>>();
+  let nextTimerId = 1;
+  const timers = new Map<number, () => void>();
 
   const document = {
     getElementById: (id: string) => byId.get(id) ?? null,
@@ -342,6 +344,14 @@ function createWebviewHarness() {
       renderSafeMarkdown,
       renderSafeInlineMarkdown,
     },
+    setTimeout: (cb: () => void) => {
+      const id = nextTimerId++;
+      timers.set(id, cb);
+      return id;
+    },
+    clearTimeout: (id: number) => {
+      timers.delete(id);
+    },
     Date,
     JSON,
     Map,
@@ -356,6 +366,20 @@ function createWebviewHarness() {
 
   vm.createContext(sandbox);
   vm.runInContext(inlineScript, sandbox);
+
+  const sendMessage = (msg: any) => {
+    for (const cb of windowListeners.get('message') ?? []) {
+      cb({ data: msg });
+    }
+  };
+
+  const flushTimers = () => {
+    const pending = [...timers.entries()];
+    timers.clear();
+    for (const [, cb] of pending) {
+      cb();
+    }
+  };
 
   const sendState = (orchestrator: any, extra: any = {}) => {
     const msg = {
@@ -391,12 +415,10 @@ function createWebviewHarness() {
       },
       ...extra,
     };
-    for (const cb of windowListeners.get('message') ?? []) {
-      cb({ data: msg });
-    }
+    sendMessage(msg);
   };
 
-  return { html, byId, paneChat, timeline, postedMessages, sendState };
+  return { html, byId, paneChat, timeline, postedMessages, sendState, sendMessage, flushTimers, pendingTimerCount: () => timers.size };
 }
 
 test('Webview HTML preserves CSP, nonce, and restricts Astra effort dropdown to low/medium/high', () => {
@@ -830,4 +852,442 @@ test('Webview Reviewer Thinking Effort dropdown syncs, normalizes, disables when
     },
   });
   assert.equal(selRevEffort.value, 'high');
+});
+
+function loadSidebarProviderClass(vscodeStub: any): any {
+  const srcPath = path.resolve(process.cwd(), 'src/webview/sidebarProvider.ts');
+  const source = fs.readFileSync(srcPath, 'utf8');
+  const transpiled = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+  }).outputText;
+
+  const mod = { exports: {} as any };
+  const fakeRequire = (id: string) => {
+    if (id === 'vscode') return vscodeStub;
+    if (id === '../orchestrator/schemas.js') {
+      return {
+        clampAstraEffort: (v: any) => v,
+        normalizeReviewerEffort: (v: any) => v,
+      };
+    }
+    if (id === '../usage/usageManager.js') {
+      return { normalizeReviewerPriorityOrder: (v: any) => v };
+    }
+    if (id === '../prompts/promptStore.js') {
+      return { AGENT_PROMPT_LABELS: {}, AGENT_PROMPT_ROLES: [] };
+    }
+    if (id === './webviewHtml.js') {
+      return { buildWebviewHtml: () => '<!DOCTYPE html><html></html>' };
+    }
+    return require(id);
+  };
+  const fn = new Function('require', 'module', 'exports', transpiled);
+  fn(fakeRequire, mod, mod.exports);
+  return mod.exports.AgentBridgeSidebarProvider;
+}
+
+test('Webview Copy button renders on nonempty entries, keeps disclosures isolated, handles feedback/retry/stale responses, and avoids duplicate listeners', () => {
+  const { byId, timeline, postedMessages, sendState, sendMessage, flushTimers, pendingTimerCount } = createWebviewHarness();
+
+  const entries = [
+    {
+      id: 'u-1',
+      timestamp: '2026-12-20T21:00:00.000Z',
+      role: 'user',
+      kind: 'message',
+      markdown: 'Please fix `foo`\n```ts\nconst x = 1;\n```',
+    },
+    {
+      id: 'plan-1',
+      timestamp: '2026-12-20T21:01:00.000Z',
+      role: 'astra',
+      kind: 'plan_handoff',
+      model: 'gpt-6.3-astra',
+      effort: 'high',
+      markdown: '  Plan step 1\n- Item A',
+    },
+    {
+      id: 'h-1',
+      timestamp: '2026-12-20T21:02:00.000Z',
+      role: 'helium',
+      kind: 'helium_report',
+      title: 'Helium Pass #1',
+      markdown: 'Pass 1 notes.',
+    },
+    {
+      id: 'sol-1',
+      timestamp: '2026-12-20T21:03:00.000Z',
+      role: 'sol',
+      kind: 'sol_approved',
+      reviewerLabel: 'Claude Sonnet 5.5',
+      markdown: 'Approved with [link](https://example.com).',
+    },
+    {
+      id: 'empty-1',
+      timestamp: '2026-12-20T21:04:00.000Z',
+      role: 'system',
+      kind: 'status',
+      markdown: '   \n\t  ',
+    },
+    {
+      id: '',
+      timestamp: '2026-12-20T21:05:00.000Z',
+      role: 'astra',
+      kind: 'message',
+      markdown: 'Entry without ID',
+    },
+  ];
+
+  sendState({ sessionId: 'sess-a', phase: 'idle', timeline: entries });
+
+  const copyButtons = timeline.querySelectorAll('.copy-msg-btn');
+  assert.equal(copyButtons.length, 4, 'only nonempty entries with IDs get Copy buttons');
+
+  const userBtn = copyButtons.find((b) => b.getAttribute('data-entry-id') === 'u-1')!;
+  const planBtn = copyButtons.find((b) => b.getAttribute('data-entry-id') === 'plan-1')!;
+  const heliumBtn = copyButtons.find((b) => b.getAttribute('data-entry-id') === 'h-1')!;
+  const solBtn = copyButtons.find((b) => b.getAttribute('data-entry-id') === 'sol-1')!;
+  assert.ok(userBtn && planBtn && heliumBtn && solBtn);
+
+  // Accessible attributes & button type
+  for (const btn of copyButtons) {
+    assert.equal(btn.tagName, 'BUTTON');
+    assert.equal(btn.getAttribute('type'), 'button');
+    assert.ok((btn.getAttribute('aria-label') || '').includes('Copy'));
+    assert.ok((btn.getAttribute('title') || '').includes('Copy'));
+    assert.equal(btn.getAttribute('data-copy-state'), 'idle');
+    assert.equal(btn.listenerCount('click'), 1);
+  }
+
+  // Expandable pass Copy button must be outside <details> / <summary> so clicking never toggles disclosure
+  const planDetails = timeline.querySelector('details[data-entry-id="plan-1"][data-disclosure-kind="step"]')!;
+  assert.equal(planDetails.querySelector('.copy-msg-btn'), null, 'Copy button must not sit inside <details>');
+  assert.equal(planDetails.open, false);
+
+  postedMessages.length = 0;
+  planBtn.click();
+  assert.equal(planDetails.open, false, 'clicking Copy must not open collapsed step');
+  assert.equal(postedMessages.length, 1);
+  const req1 = postedMessages[0];
+  assert.equal(req1.type, 'copyTimelineMessage');
+  assert.equal(req1.sessionId, 'sess-a');
+  assert.equal(req1.itemId, 'plan-1');
+  assert.equal(typeof req1.requestId, 'string');
+  assert.equal(planBtn.getAttribute('data-copy-state'), 'pending');
+  assert.equal(planBtn.disabled, true);
+  assert.notEqual(planBtn.textContent, 'Copied', 'must not show Copied before success response');
+
+  // Duplicate click while pending is ignored
+  planBtn.click();
+  assert.equal(postedMessages.length, 1);
+
+  // Stale/mismatched response is ignored
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: 'stale-req',
+    sessionId: 'sess-a',
+    itemId: 'plan-1',
+    ok: true,
+  });
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: req1.requestId,
+    sessionId: 'sess-other',
+    itemId: 'plan-1',
+    ok: true,
+  });
+  assert.equal(planBtn.getAttribute('data-copy-state'), 'pending');
+
+  // Valid success response -> shows Copied, announces, then restores after timeout
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: req1.requestId,
+    sessionId: 'sess-a',
+    itemId: 'plan-1',
+    ok: true,
+  });
+  assert.equal(planBtn.getAttribute('data-copy-state'), 'copied');
+  assert.equal(planBtn.textContent, 'Copied');
+  assert.equal(planBtn.classList.contains('copied'), true);
+  assert.equal(planBtn.disabled, false);
+  assert.ok(byId.get('copyLiveRegion')!.textContent.includes('Copied'));
+  assert.equal(pendingTimerCount(), 1);
+
+  flushTimers();
+  assert.equal(planBtn.getAttribute('data-copy-state'), 'idle');
+  assert.equal(planBtn.textContent, 'Copy');
+  assert.equal(planBtn.classList.contains('copied'), false);
+  assert.equal(planBtn.getAttribute('aria-label'), planBtn.getAttribute('data-default-aria-label'));
+
+  // Failure response -> clear retryable error feedback (HTML safely rendered as textContent), retry succeeds
+  postedMessages.length = 0;
+  solBtn.click();
+  const reqFail = postedMessages[0];
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: reqFail.requestId,
+    sessionId: 'sess-a',
+    itemId: 'sol-1',
+    ok: false,
+    error: 'Clipboard busy <script>alert(1)</script>',
+  });
+  assert.equal(solBtn.getAttribute('data-copy-state'), 'error');
+  assert.equal(solBtn.textContent, 'Retry');
+  assert.equal(solBtn.classList.contains('copy-error'), true);
+  assert.equal(solBtn.disabled, false);
+  const solCard = timeline.querySelector('.msg-card[data-timeline-key="sol-1"]')!;
+  const errNote = solCard.querySelector('.copy-error-note')!;
+  assert.ok(errNote);
+  assert.equal(errNote.getAttribute('role'), 'alert');
+  assert.equal(errNote.textContent, 'Copy failed: Clipboard busy <script>alert(1)</script>');
+  assert.equal(errNote.innerHTML, '', 'error note must use textContent, never raw innerHTML');
+
+  // Retry sends a new requestId and clears error feedback on success
+  postedMessages.length = 0;
+  solBtn.click();
+  const reqRetry = postedMessages[0];
+  assert.notEqual(reqRetry.requestId, reqFail.requestId);
+  assert.equal(solCard.querySelector('.copy-error-note'), null);
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: reqRetry.requestId,
+    sessionId: 'sess-a',
+    itemId: 'sol-1',
+    ok: true,
+  });
+  assert.equal(solBtn.getAttribute('data-copy-state'), 'copied');
+  assert.equal(solBtn.classList.contains('copy-error'), false);
+
+  // State refresh preserves DOM node and listener count (no duplicates)
+  sendState({ sessionId: 'sess-a', phase: 'helium_coding', timeline: entries });
+  const userBtnAfterRefresh = timeline.querySelectorAll('.copy-msg-btn').find((b) => b.getAttribute('data-entry-id') === 'u-1')!;
+  assert.strictEqual(userBtnAfterRefresh, userBtn);
+  assert.equal(userBtnAfterRefresh.listenerCount('click'), 1);
+
+  // Updating an entry while copy is pending ignores the stale response for the replaced button
+  postedMessages.length = 0;
+  userBtn.click();
+  const reqReplaced = postedMessages[0];
+  const updatedEntries = entries.map((e) =>
+    e.id === 'u-1' ? { ...e, markdown: 'Updated prompt text' } : e
+  );
+  sendState({ sessionId: 'sess-a', phase: 'idle', timeline: updatedEntries });
+  const userBtnUpdated = timeline.querySelectorAll('.copy-msg-btn').find((b) => b.getAttribute('data-entry-id') === 'u-1')!;
+  assert.notStrictEqual(userBtnUpdated, userBtn);
+  assert.equal(userBtnUpdated.listenerCount('click'), 1);
+  assert.equal(userBtnUpdated.getAttribute('data-copy-state'), 'idle');
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: reqReplaced.requestId,
+    sessionId: 'sess-a',
+    itemId: 'u-1',
+    ok: true,
+  });
+  assert.equal(userBtnUpdated.getAttribute('data-copy-state'), 'idle', 'stale result must not flip replaced entry button');
+
+  // New message gets a working Copy button
+  const withNew = [
+    ...updatedEntries,
+    {
+      id: 'new-1',
+      timestamp: '2026-12-20T21:06:00.000Z',
+      role: 'helium',
+      kind: 'helium_final',
+      markdown: 'Final summary',
+    },
+  ];
+  sendState({ sessionId: 'sess-a', phase: 'idle', timeline: withNew });
+  const newBtn = timeline.querySelectorAll('.copy-msg-btn').find((b) => b.getAttribute('data-entry-id') === 'new-1')!;
+  assert.ok(newBtn);
+  assert.equal(newBtn.listenerCount('click'), 1);
+
+  // Switching sessions while a copy is pending ignores late response; switching back restores working Copy button
+  postedMessages.length = 0;
+  newBtn.click();
+  const reqOldSession = postedMessages[0];
+  sendState({ sessionId: 'sess-b', phase: 'idle', timeline: entries });
+  sendMessage({
+    type: 'copyTimelineMessageResult',
+    requestId: reqOldSession.requestId,
+    sessionId: 'sess-a',
+    itemId: 'new-1',
+    ok: true,
+  });
+  const sessBBtns = timeline.querySelectorAll('.copy-msg-btn');
+  assert.equal(sessBBtns.length, 4);
+  sessBBtns.forEach((b) => {
+    assert.equal(b.getAttribute('data-copy-state'), 'idle');
+    assert.equal(b.listenerCount('click'), 1);
+  });
+
+  // Restore sess-a -> Copy buttons wired cleanly once
+  sendState({ sessionId: 'sess-a', phase: 'idle', timeline: withNew });
+  const restoredBtn = timeline.querySelectorAll('.copy-msg-btn').find((b) => b.getAttribute('data-entry-id') === 'new-1')!;
+  assert.ok(restoredBtn);
+  assert.equal(restoredBtn.getAttribute('data-copy-state'), 'idle');
+  assert.equal(restoredBtn.listenerCount('click'), 1);
+  postedMessages.length = 0;
+  restoredBtn.click();
+  assert.equal(postedMessages.length, 1);
+  assert.equal(postedMessages[0].sessionId, 'sess-a');
+  assert.equal(postedMessages[0].itemId, 'new-1');
+});
+
+test('AgentBridgeSidebarProvider resolves copyTimelineMessage verbatim by session and item ID, rejects stale requests, and reports clipboard errors safely', async () => {
+  const clipboardWrites: string[] = [];
+  const errorPopups: string[] = [];
+  const posted: any[] = [];
+  let clipboardError: Error | null = null;
+
+  const vscodeStub = {
+    env: {
+      clipboard: {
+        writeText: async (text: string) => {
+          if (clipboardError) throw clipboardError;
+          clipboardWrites.push(text);
+        },
+      },
+    },
+    window: {
+      showErrorMessage: (msg: string) => {
+        errorPopups.push(msg);
+      },
+    },
+    workspace: { workspaceFolders: [] },
+    commands: { executeCommand: async () => {} },
+    ConfigurationTarget: { Global: 1 },
+  };
+
+  const Provider = loadSidebarProviderClass(vscodeStub);
+  const verbatimMarkdown = '  Leading spaces\r\n```ts\n  const url = "[docs](https://example.com/a?b=1&c=2)";\n```\n<tag>raw</tag>  ';
+  const snapshot = {
+    sessionId: 'sess-live',
+    timeline: [
+      { id: 'item-1', role: 'user', kind: 'message', markdown: verbatimMarkdown },
+      { id: 'item-empty', role: 'system', kind: 'status', markdown: '   \n  ' },
+    ],
+  };
+
+  let telemetryCalls = 0;
+  const handlerRef: { fn?: (msg: any) => Promise<void> } = {};
+  const provider = new Provider({
+    extensionUri: {},
+    orchestrator: {
+      on: () => {},
+      getStateSnapshot: () => snapshot,
+      listSavedSessions: () => [],
+    },
+    telemetry: {
+      getSummary: async () => {
+        telemetryCalls++;
+        return {};
+      },
+    },
+    usageManager: { on: () => {} },
+    promptStore: { isCustomized: () => false, getPath: () => '' },
+    refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+    startupWarnings: [],
+  });
+
+  provider.resolveWebviewView({
+    webview: {
+      options: {},
+      html: '',
+      onDidReceiveMessage: (cb: (msg: any) => Promise<void>) => {
+        handlerRef.fn = cb;
+      },
+      postMessage: async (msg: any) => {
+        posted.push(msg);
+        return true;
+      },
+    },
+  });
+  assert.ok(handlerRef.fn);
+  const sendToProvider = handlerRef.fn;
+  posted.length = 0;
+  const telemetryBefore = telemetryCalls;
+
+  // Happy path copies exact verbatim Markdown without mutating timeline
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-1',
+    sessionId: 'sess-live',
+    itemId: 'item-1',
+  });
+  assert.deepEqual(clipboardWrites, [verbatimMarkdown]);
+  assert.equal(snapshot.timeline[0].markdown, verbatimMarkdown);
+  assert.deepEqual(posted.at(-1), {
+    type: 'copyTimelineMessageResult',
+    requestId: 'r-1',
+    sessionId: 'sess-live',
+    itemId: 'item-1',
+    ok: true,
+  });
+
+  // Stale session rejected without clipboard write
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-2',
+    sessionId: 'sess-stale',
+    itemId: 'item-1',
+  });
+  assert.equal(clipboardWrites.length, 1);
+  assert.equal(posted.at(-1).ok, false);
+  assert.equal(posted.at(-1).requestId, 'r-2');
+  assert.equal(posted.at(-1).sessionId, 'sess-stale');
+
+  // Missing item rejected without clipboard write
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-3',
+    sessionId: 'sess-live',
+    itemId: 'missing-id',
+  });
+  assert.equal(clipboardWrites.length, 1);
+  assert.equal(posted.at(-1).ok, false);
+  assert.equal(posted.at(-1).requestId, 'r-3');
+
+  // Empty/whitespace markdown rejected without clipboard write
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-4',
+    sessionId: 'sess-live',
+    itemId: 'item-empty',
+  });
+  assert.equal(clipboardWrites.length, 1);
+  assert.equal(posted.at(-1).ok, false);
+  assert.equal(posted.at(-1).requestId, 'r-4');
+
+  // Invalid request rejected
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-5',
+    sessionId: '',
+    itemId: 'item-1',
+  });
+  assert.equal(posted.at(-1).ok, false);
+
+  // Clipboard failure sends scoped error response without popup
+  clipboardError = new Error('Permission denied');
+  await sendToProvider({
+    type: 'copyTimelineMessage',
+    requestId: 'r-6',
+    sessionId: 'sess-live',
+    itemId: 'item-1',
+  });
+  assert.deepEqual(posted.at(-1), {
+    type: 'copyTimelineMessageResult',
+    requestId: 'r-6',
+    sessionId: 'sess-live',
+    itemId: 'item-1',
+    ok: false,
+    error: 'Clipboard write failed: Permission denied',
+  });
+  assert.deepEqual(errorPopups, []);
+  assert.equal(telemetryCalls, telemetryBefore, 'copy must not touch telemetry');
 });

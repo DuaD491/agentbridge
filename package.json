@@ -234,7 +234,7 @@
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.test.js",
-    "package": "node scripts/build.mjs && npx vsce package --no-dependencies --allow-missing-repository"
+    "package": "node scripts/build.mjs && node scripts/package.mjs"
   },
   "dependencies": {
     "markdown-it": "^15.1.1",
