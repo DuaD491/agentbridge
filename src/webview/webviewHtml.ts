@@ -812,6 +812,155 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       gap: 6px;
     }
 
+    .composer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .voice-mic-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 26px;
+      min-width: 28px;
+      padding: 0 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      color: var(--fg);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .voice-mic-btn:hover { background: rgba(128,128,128,0.22); }
+    .voice-mic-btn:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+    }
+    .voice-mic-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .voice-mic-btn.recording {
+      background: rgba(248,81,73,0.18);
+      border-color: var(--high);
+      color: var(--high);
+    }
+    .voice-mic-btn.busy {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .voice-mic-btn.unavailable {
+      opacity: 0.7;
+    }
+    .voice-mic-btn svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+      fill: currentColor;
+      flex-shrink: 0;
+    }
+
+    .voice-panel {
+      display: none;
+      flex-direction: column;
+      gap: 5px;
+      padding: 6px 8px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--card-bg);
+      font-size: 11.5px;
+      line-height: 1.35;
+    }
+    .voice-panel.visible { display: flex; }
+    .voice-panel.recording {
+      border-color: var(--high);
+      background: rgba(248,81,73,0.08);
+    }
+    .voice-panel.error,
+    .voice-panel.unavailable {
+      border-color: var(--warn);
+      background: rgba(210,153,34,0.09);
+    }
+    .voice-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .voice-status-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
+    .voice-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--high);
+      flex-shrink: 0;
+      animation: voicePulse 1.1s ease-in-out infinite;
+    }
+    @keyframes voicePulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.82); }
+    }
+    .voice-meter {
+      flex: 1;
+      min-width: 50px;
+      height: 6px;
+      border-radius: 3px;
+      background: rgba(128,128,128,0.22);
+      overflow: hidden;
+    }
+    .voice-meter-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 3px;
+      background: var(--ok);
+      transition: width 60ms linear;
+    }
+    .voice-time {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      color: var(--fg);
+      flex-shrink: 0;
+    }
+    .voice-lang-tag {
+      font-size: 9.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      padding: 1px 4px;
+      border-radius: 3px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .voice-detail {
+      font-size: 11px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .voice-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .voice-mini-btn {
+      padding: 2px 7px;
+      font-size: 11px;
+      border-radius: 4px;
+    }
+    .voice-notice {
+      font-size: 10.5px;
+      color: var(--muted);
+      display: none;
+    }
+    .voice-notice.visible { display: block; }
+
     .btn {
       background: var(--accent);
       color: var(--accent-fg);
@@ -1050,10 +1199,34 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 
   <!-- MAIN CHAT COMPOSER -->
   <div class="composer" id="mainComposer">
+    <div class="voice-panel" id="voicePanel" role="status" aria-live="polite">
+      <div class="voice-row" id="voiceHeaderRow">
+        <div class="voice-status-left">
+          <span class="voice-dot" id="voiceRecDot" style="display:none;"></span>
+          <strong id="voiceStateLabel">Local dictation</strong>
+          <span class="voice-lang-tag" id="voiceLangTag">AUTO</span>
+        </div>
+        <span class="voice-time" id="voiceElapsed" style="display:none;">0:00</span>
+      </div>
+      <div class="voice-row" id="voiceMeterRow" style="display:none;">
+        <div class="voice-meter" role="meter" aria-label="Microphone level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="voiceMeterBar">
+          <div class="voice-meter-fill" id="voiceMeterFill"></div>
+        </div>
+      </div>
+      <div class="voice-detail" id="voiceDetail" style="display:none;"></div>
+      <div class="voice-actions" id="voiceActionsRow"></div>
+    </div>
+    <div class="voice-notice" id="voiceNotice" aria-live="polite"></div>
     <textarea id="promptInput" placeholder="Ask Astra or request a feature / bugfix... (Ctrl+Enter to send)"></textarea>
     <div class="btn-row">
       <span style="font-size:10.5px; color:var(--muted);" id="wsLabel"></span>
-      <button class="btn" id="sendBtn">Send</button>
+      <div class="composer-actions">
+        <button type="button" class="voice-mic-btn" id="voiceMicBtn" aria-label="Start local voice dictation" aria-pressed="false" title="Dictate locally with Whisper (Escape cancels)">
+          <svg id="voiceMicIcon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.5a2.5 2.5 0 0 0 2.5-2.5V3.5a2.5 2.5 0 1 0-5 0V8A2.5 2.5 0 0 0 8 10.5zM6.5 3.5a1.5 1.5 0 0 1 3 0V8a1.5 1.5 0 0 1-3 0V3.5zm5 4.5a.5.5 0 0 0-1 0 2.5 2.5 0 0 1-5 0 .5.5 0 0 0-1 0 3.5 3.5 0 0 0 3 3.46V13.5H5.5a.5.5 0 0 0 0 1h5a.5.5 0 0 0 0-1H8.5v-2.04A3.5 3.5 0 0 0 11.5 8z"/></svg>
+          <span id="voiceMicBtnLabel" style="display:none;">Stop</span>
+        </button>
+        <button class="btn" id="sendBtn">Send</button>
+      </div>
     </div>
   </div>
 
@@ -1183,6 +1356,27 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       <label for="chkSkipPerms" style="margin:0; font-weight:normal;">Auto-approve Helium workspace edits & tests</label>
     </div>
 
+    <div class="section-title">Local Voice Dictation (Whisper)</div>
+    <div class="form-group">
+      <label for="selVoiceLanguage">Dictation Language</label>
+      <select id="selVoiceLanguage">
+        <option value="auto">Auto-detect (multilingual)</option>
+        <option value="en">English (en)</option>
+        <option value="de">German (de)</option>
+      </select>
+    </div>
+    <div class="form-group">
+      <label for="selVoiceModel">Local Whisper Model (CPU int8)</label>
+      <select id="selVoiceModel">
+        <option value="tiny">tiny (fastest, ~530 MB on disk)</option>
+        <option value="base">base (recommended, ~600 MB on disk)</option>
+        <option value="small">small (higher accuracy, ~940 MB on disk)</option>
+      </select>
+      <span style="font-size:11px; color:var(--muted);">
+        Runs fully offline inside an isolated environment in extension storage. No API key or cloud upload.
+      </span>
+    </div>
+
     <button class="btn" id="openMonitorBtn3" style="margin-top:4px;">Open Full Usage & Bottleneck Monitor</button>
   </div>
 
@@ -1207,6 +1401,11 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     let latestState = null;
     let latestTelemetry = null;
     let selectedTarget = 'helium';
+    let latestVoiceState = null;
+    let voiceDraftAnchor = null;
+    let voiceSetupPanelDismissed = false;
+    let voiceUnavailablePanelOpen = false;
+    let voiceNoticeTimer = null;
 
     // Per-session disclosure state keyed by sessionId -> Map<entryKey+kind, boolean>
     const disclosureStateBySession = new Map();
@@ -2138,8 +2337,301 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         document.getElementById('sendBtn').click();
+      } else if (e.key === 'Escape' && isVoiceActiveOrInstalling()) {
+        e.preventDefault();
+        vscode.postMessage({ type: 'voiceCancel' });
       }
     });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && isVoiceActiveOrInstalling()) {
+        e.preventDefault();
+        vscode.postMessage({ type: 'voiceCancel' });
+      }
+    });
+
+    function getCurrentSessionId() {
+      return String(latestState?.orchestrator?.sessionId || '');
+    }
+
+    function formatVoiceElapsed(ms) {
+      const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return mins + ':' + String(secs).padStart(2, '0');
+    }
+
+    function isVoiceActiveOrInstalling() {
+      const p = latestVoiceState?.phase;
+      return p === 'checking' || p === 'starting' || p === 'recording' || p === 'loading' || p === 'transcribing' || p === 'installing';
+    }
+
+    function captureVoiceDraftAnchor(sessionId) {
+      const input = document.getElementById('promptInput');
+      if (!input) return;
+      const val = String(input.value || '');
+      const start = typeof input.selectionStart === 'number' ? input.selectionStart : val.length;
+      const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+      voiceDraftAnchor = {
+        sessionId: String(sessionId || getCurrentSessionId()),
+        start,
+        end,
+        valueSnapshot: val,
+      };
+    }
+
+    function insertDictatedText(draft, start, end, rawTranscript) {
+      const clean = String(rawTranscript || '').trim();
+      const safeDraft = String(draft || '');
+      const len = safeDraft.length;
+      const s = Math.max(0, Math.min(len, Number.isFinite(start) ? Math.floor(start) : len));
+      const e = Math.max(s, Math.min(len, Number.isFinite(end) ? Math.floor(end) : s));
+      if (!clean) return { value: safeDraft, caret: e };
+      const before = safeDraft.slice(0, s);
+      const after = safeDraft.slice(e);
+      const startsWithPunct = /^[,.;:!?\\)\\]]/.test(clean);
+      const needLead = before.length > 0 && !/\\s$/.test(before) && !/[\\/(\\[{]$/.test(before) && !startsWithPunct;
+      const needTrail = after.length > 0 && !/^\\s/.test(after) && !/^[,.;:!?\\)\\]}]/.test(after) && !/[\\/(\\[{]$/.test(clean);
+      const prefix = needLead ? ' ' : '';
+      const suffix = needTrail ? ' ' : '';
+      return {
+        value: before + prefix + clean + suffix + after,
+        caret: before.length + prefix.length + clean.length,
+      };
+    }
+
+    function showVoiceNotice(text) {
+      const el = document.getElementById('voiceNotice');
+      if (!el) return;
+      if (voiceNoticeTimer) {
+        clearTimeout(voiceNoticeTimer);
+        voiceNoticeTimer = null;
+      }
+      el.textContent = text;
+      el.classList.add('visible');
+      voiceNoticeTimer = setTimeout(() => {
+        el.classList.remove('visible');
+        el.textContent = '';
+      }, 4500);
+    }
+
+    function setVoiceMeterUi(level, elapsedMs) {
+      const pct = Math.max(0, Math.min(100, Math.round((Number(level) || 0) * 100)));
+      const fill = document.getElementById('voiceMeterFill');
+      const bar = document.getElementById('voiceMeterBar');
+      const elapsedEl = document.getElementById('voiceElapsed');
+      if (fill) fill.style.width = pct + '%';
+      if (bar) bar.setAttribute('aria-valuenow', String(pct));
+      if (elapsedEl) elapsedEl.textContent = formatVoiceElapsed(elapsedMs);
+    }
+
+    function addVoiceActionBtn(container, label, cls, onClick) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn voice-mini-btn ' + (cls || 'btn-secondary');
+      btn.textContent = label;
+      btn.addEventListener('click', onClick);
+      container.appendChild(btn);
+    }
+
+    const VOICE_MIC_SVG_PATH = 'M8 10.5a2.5 2.5 0 0 0 2.5-2.5V3.5a2.5 2.5 0 1 0-5 0V8A2.5 2.5 0 0 0 8 10.5zM6.5 3.5a1.5 1.5 0 0 1 3 0V8a1.5 1.5 0 0 1-3 0V3.5zm5 4.5a.5.5 0 0 0-1 0 2.5 2.5 0 0 1-5 0 .5.5 0 0 0-1 0 3.5 3.5 0 0 0 3 3.46V13.5H5.5a.5.5 0 0 0 0 1h5a.5.5 0 0 0 0-1H8.5v-2.04A3.5 3.5 0 0 0 11.5 8z';
+    const VOICE_STOP_SVG_PATH = 'M4 4h8v8H4z';
+
+    function renderVoiceState() {
+      const v = latestVoiceState;
+      const micBtn = document.getElementById('voiceMicBtn');
+      const micIcon = document.getElementById('voiceMicIcon');
+      const micLabel = document.getElementById('voiceMicBtnLabel');
+      const panel = document.getElementById('voicePanel');
+      const recDot = document.getElementById('voiceRecDot');
+      const stateLabel = document.getElementById('voiceStateLabel');
+      const langTag = document.getElementById('voiceLangTag');
+      const elapsedEl = document.getElementById('voiceElapsed');
+      const meterRow = document.getElementById('voiceMeterRow');
+      const detailEl = document.getElementById('voiceDetail');
+      const actionsRow = document.getElementById('voiceActionsRow');
+      const selLang = document.getElementById('selVoiceLanguage');
+      const selModel = document.getElementById('selVoiceModel');
+
+      if (!micBtn || !panel || !actionsRow) return;
+      if (!v) {
+        panel.classList.remove('visible');
+        return;
+      }
+
+      if (selLang && v.language) selLang.value = v.language;
+      if (selModel && v.model) selModel.value = v.model;
+      if (langTag) langTag.textContent = String(v.language || 'auto').toUpperCase();
+
+      const phase = v.phase || 'idle';
+      const isRec = phase === 'recording';
+      const isBusy = phase === 'checking' || phase === 'starting' || phase === 'loading' || phase === 'transcribing' || phase === 'installing';
+
+      micBtn.classList.toggle('recording', isRec);
+      micBtn.classList.toggle('busy', isBusy && !isRec);
+      micBtn.classList.toggle('unavailable', phase === 'unavailable');
+      micBtn.disabled = isBusy && !isRec;
+      micBtn.setAttribute('aria-pressed', isRec ? 'true' : 'false');
+      micBtn.setAttribute(
+        'aria-label',
+        isRec
+          ? 'Stop recording and transcribe locally'
+          : isBusy
+            ? 'Local voice dictation busy'
+            : phase === 'setup_required'
+              ? 'Set up local Whisper dictation'
+              : phase === 'unavailable'
+                ? 'Local voice dictation unavailable (click for details)'
+                : 'Start local voice dictation'
+      );
+      if (micIcon) {
+        const pathEl = micIcon.querySelector('path');
+        if (pathEl) pathEl.setAttribute('d', isRec ? VOICE_STOP_SVG_PATH : VOICE_MIC_SVG_PATH);
+      }
+      if (micLabel) {
+        micLabel.style.display = isRec ? 'inline' : 'none';
+        micLabel.textContent = 'Stop';
+      }
+
+      actionsRow.innerHTML = '';
+      panel.classList.remove('recording', 'error', 'unavailable');
+      if (recDot) recDot.style.display = 'none';
+      if (elapsedEl) elapsedEl.style.display = 'none';
+      if (meterRow) meterRow.style.display = 'none';
+      if (detailEl) {
+        detailEl.style.display = 'none';
+        detailEl.textContent = '';
+      }
+
+      let showPanel = false;
+
+      if (phase === 'recording') {
+        showPanel = true;
+        panel.classList.add('recording');
+        if (recDot) recDot.style.display = 'inline-block';
+        if (stateLabel) stateLabel.textContent = 'Recording locally';
+        if (elapsedEl) elapsedEl.style.display = 'inline';
+        if (meterRow) meterRow.style.display = 'flex';
+        setVoiceMeterUi(v.level || 0, v.elapsedMs || 0);
+        if (detailEl && v.sourceName) {
+          detailEl.style.display = 'block';
+          detailEl.textContent = 'Input: ' + v.sourceName + ' • max ' + v.maxDurationSeconds + 's';
+        }
+        addVoiceActionBtn(actionsRow, 'Stop & Transcribe', '', () => {
+          vscode.postMessage({ type: 'voiceStop' });
+        });
+        addVoiceActionBtn(actionsRow, 'Cancel (Esc)', 'btn-secondary', () => {
+          vscode.postMessage({ type: 'voiceCancel' });
+        });
+      } else if (phase === 'checking' || phase === 'starting' || phase === 'loading' || phase === 'transcribing') {
+        showPanel = true;
+        if (stateLabel) {
+          stateLabel.textContent =
+            phase === 'checking' ? 'Checking audio...'
+              : phase === 'starting' ? 'Starting microphone...'
+                : phase === 'loading' ? 'Loading local Whisper...'
+                  : 'Transcribing locally...';
+        }
+        if (detailEl && v.statusMessage) {
+          detailEl.style.display = 'block';
+          detailEl.textContent = v.statusMessage;
+        }
+        addVoiceActionBtn(actionsRow, 'Cancel (Esc)', 'btn-secondary', () => {
+          vscode.postMessage({ type: 'voiceCancel' });
+        });
+      } else if (phase === 'installing') {
+        showPanel = true;
+        if (stateLabel) stateLabel.textContent = 'Setting up local Whisper...';
+        if (detailEl) {
+          detailEl.style.display = 'block';
+          detailEl.textContent = v.setup?.progressMessage || v.statusMessage || 'Installing...';
+        }
+        addVoiceActionBtn(actionsRow, 'Cancel', 'btn-secondary', () => {
+          vscode.postMessage({ type: 'voiceCancel' });
+        });
+      } else if (phase === 'setup_required' && !voiceSetupPanelDismissed) {
+        showPanel = true;
+        if (stateLabel) stateLabel.textContent = 'Set up local Whisper dictation';
+        if (detailEl) {
+          detailEl.style.display = 'block';
+          detailEl.textContent =
+            'One-time setup (~' + (v.setup?.estimatedDownloadMb || 600) + ' MB on disk) installs pinned faster-whisper packages and the multilingual "' +
+            (v.model || 'base') + '" model into isolated extension storage (' + (v.setup?.storageDir || 'globalStorage/voice') +
+            '). No global install, no API key, and audio stays on this device.';
+        }
+        addVoiceActionBtn(actionsRow, 'Set Up Voice', '', () => {
+          vscode.postMessage({ type: 'voiceSetup', confirmed: false });
+        });
+        addVoiceActionBtn(actionsRow, 'Close', 'btn-secondary', () => {
+          voiceSetupPanelDismissed = true;
+          renderVoiceState();
+        });
+      } else if (phase === 'error' && v.error) {
+        showPanel = true;
+        panel.classList.add('error');
+        if (stateLabel) stateLabel.textContent = v.error.message || 'Voice dictation error';
+        if (detailEl && v.error.guidance) {
+          detailEl.style.display = 'block';
+          detailEl.textContent = v.error.guidance;
+        }
+        if (v.error.canSetup) {
+          addVoiceActionBtn(actionsRow, 'Retry Setup', '', () => {
+            vscode.postMessage({ type: 'voiceSetup', confirmed: false });
+          });
+        } else if (v.error.retryable) {
+          addVoiceActionBtn(actionsRow, 'Retry', '', () => {
+            captureVoiceDraftAnchor(getCurrentSessionId());
+            vscode.postMessage({ type: 'voiceStart', sessionId: getCurrentSessionId() });
+          });
+        }
+        addVoiceActionBtn(actionsRow, 'Dismiss', 'btn-secondary', () => {
+          vscode.postMessage({ type: 'voiceDismissError' });
+        });
+      } else if (phase === 'unavailable' && voiceUnavailablePanelOpen) {
+        showPanel = true;
+        panel.classList.add('unavailable');
+        if (stateLabel) stateLabel.textContent = v.error?.message || 'Voice dictation unavailable';
+        if (detailEl && (v.error?.guidance || v.availability?.guidance)) {
+          detailEl.style.display = 'block';
+          detailEl.textContent = v.error?.guidance || v.availability?.guidance;
+        }
+        addVoiceActionBtn(actionsRow, 'Recheck', '', () => {
+          vscode.postMessage({ type: 'voiceRefresh' });
+        });
+        addVoiceActionBtn(actionsRow, 'Dismiss', 'btn-secondary', () => {
+          voiceUnavailablePanelOpen = false;
+          renderVoiceState();
+        });
+      }
+
+      panel.classList.toggle('visible', showPanel);
+    }
+
+    const voiceMicBtnEl = document.getElementById('voiceMicBtn');
+    if (voiceMicBtnEl) {
+      voiceMicBtnEl.addEventListener('click', () => {
+        const phase = latestVoiceState?.phase || 'idle';
+        if (phase === 'recording') {
+          vscode.postMessage({ type: 'voiceStop' });
+          return;
+        }
+        if (phase === 'setup_required') {
+          voiceSetupPanelDismissed = false;
+          renderVoiceState();
+          return;
+        }
+        if (phase === 'unavailable') {
+          voiceUnavailablePanelOpen = !voiceUnavailablePanelOpen;
+          renderVoiceState();
+          return;
+        }
+        if (isVoiceActiveOrInstalling()) return;
+        voiceSetupPanelDismissed = false;
+        const sid = getCurrentSessionId();
+        captureVoiceDraftAnchor(sid);
+        vscode.postMessage({ type: 'voiceStart', sessionId: sid });
+      });
+    }
 
     document.getElementById('cancelBtn').addEventListener('click', () => {
       vscode.postMessage({ type: 'cancelRun' });
@@ -2302,6 +2794,18 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     document.getElementById('chkSkipPerms').addEventListener('change', (e) => {
       vscode.postMessage({ type: 'updateSetting', key: 'heliumSkipPermissions', value: e.target.checked });
     });
+    const selVoiceLangEl = document.getElementById('selVoiceLanguage');
+    if (selVoiceLangEl) {
+      selVoiceLangEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'voiceLanguage', value: e.target.value });
+      });
+    }
+    const selVoiceModelEl = document.getElementById('selVoiceModel');
+    if (selVoiceModelEl) {
+      selVoiceModelEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'voiceModel', value: e.target.value });
+      });
+    }
 
     function populateSelect(selectEl, items, currentVal) {
       const options = [...items];
@@ -2691,6 +3195,9 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       if (!msg) return;
       if (msg.type === 'state') {
         latestState = msg;
+        if (voiceDraftAnchor && voiceDraftAnchor.sessionId !== getCurrentSessionId()) {
+          voiceDraftAnchor = null;
+        }
         renderState();
         renderSessionsList();
         renderPromptsAndMemory();
@@ -2701,6 +3208,59 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         handleCopyTimelineMessageResult(msg);
       } else if (msg.type === 'codeBlockActionResult') {
         handleCodeBlockActionResult(msg);
+      } else if (msg.type === 'voiceState') {
+        const prevPhase = latestVoiceState?.phase;
+        latestVoiceState = msg.voice || null;
+        if (latestVoiceState?.phase === 'setup_required' && prevPhase !== 'setup_required' && prevPhase !== 'installing') {
+          voiceSetupPanelDismissed = false;
+        }
+        renderVoiceState();
+      } else if (msg.type === 'voiceMeter') {
+        const m = msg.meter;
+        if (
+          m &&
+          latestVoiceState?.phase === 'recording' &&
+          m.requestId === latestVoiceState.requestId &&
+          m.sessionId === getCurrentSessionId()
+        ) {
+          latestVoiceState.level = m.level;
+          latestVoiceState.elapsedMs = m.elapsedMs;
+          setVoiceMeterUi(m.level, m.elapsedMs);
+        }
+      } else if (msg.type === 'voiceTranscript') {
+        const tr = msg.transcript;
+        const activeSid = getCurrentSessionId();
+        if (!tr || !tr.text || tr.sessionId !== activeSid) return;
+        if (voiceDraftAnchor && voiceDraftAnchor.sessionId !== activeSid) {
+          voiceDraftAnchor = null;
+          return;
+        }
+        const input = document.getElementById('promptInput');
+        if (input) {
+          const currentVal = String(input.value || '');
+          let start = typeof input.selectionStart === 'number' ? input.selectionStart : currentVal.length;
+          let end = typeof input.selectionEnd === 'number' ? input.selectionEnd : start;
+          // Preserve edits made during recording/transcription: only reuse the saved selection
+          // if the draft text is unchanged since dictation started.
+          if (voiceDraftAnchor && currentVal === voiceDraftAnchor.valueSnapshot) {
+            start = voiceDraftAnchor.start;
+            end = voiceDraftAnchor.end;
+          }
+          const next = insertDictatedText(currentVal, start, end, tr.text);
+          input.value = next.value;
+          if (typeof input.focus === 'function') input.focus();
+          if (typeof input.setSelectionRange === 'function') {
+            input.setSelectionRange(next.caret, next.caret);
+          }
+        }
+        voiceDraftAnchor = null;
+        const langNote = tr.language ? ' (' + tr.language + ')' : '';
+        showVoiceNotice('Dictation inserted' + langNote + ' — review and press Send.');
+      } else if (msg.type === 'voiceCommandToggle') {
+        // Switch to Conversation tab and snapshot composer caret for keyboard toggle.
+        const convTab = document.querySelector('.tab-btn[data-tab="chat"]');
+        if (convTab && typeof convTab.click === 'function') convTab.click();
+        captureVoiceDraftAnchor(msg.sessionId || getCurrentSessionId());
       }
     });
 

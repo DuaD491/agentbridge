@@ -82,6 +82,15 @@
       {
         "command": "agentbridge.openPromptsFolder",
         "title": "AgentBridge: Reveal Prompts Folder"
+      },
+      {
+        "command": "agentbridge.toggleDictation",
+        "title": "AgentBridge: Toggle Voice Dictation",
+        "icon": "$(mic)"
+      },
+      {
+        "command": "agentbridge.cancelDictation",
+        "title": "AgentBridge: Cancel Voice Dictation"
       }
     ],
     "menus": {
@@ -226,6 +235,38 @@
           "type": "boolean",
           "default": true,
           "description": "Allow headless Helium runs to edit workspace files and execute test suites without blocking on interactive TUI prompts."
+        },
+        "agentbridge.voiceLanguage": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "en",
+            "de"
+          ],
+          "default": "auto",
+          "description": "Language for local Whisper voice dictation: 'auto' (automatic detection), 'en' (English), or 'de' (German)."
+        },
+        "agentbridge.voiceModel": {
+          "type": "string",
+          "enum": [
+            "tiny",
+            "base",
+            "small"
+          ],
+          "default": "base",
+          "description": "Local faster-whisper CPU int8 model size. 'base' (multilingual) is the recommended default."
+        },
+        "agentbridge.voiceMaxDurationSeconds": {
+          "type": "number",
+          "minimum": 15,
+          "maximum": 300,
+          "default": 180,
+          "description": "Maximum single dictation recording duration in seconds (15–300, default 180). Audio is kept bounded in memory and never persisted."
+        },
+        "agentbridge.voiceSource": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit microphone source name (for example a PulseAudio source like RDPSource). Leave empty to auto-select the default microphone."
         }
       }
     }

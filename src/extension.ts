@@ -28,6 +28,22 @@ import {
   PromptStore,
 } from './prompts/promptStore.js';
 import { ChatSessionStore } from './sessions/chatSessionStore.js';
+import {
+  normalizeVoiceLanguage,
+  normalizeVoiceMaxDuration,
+  normalizeVoiceModel,
+  VoiceService,
+} from './voice/index.js';
+
+function readVoiceConfig() {
+  const cfg = vscode.workspace.getConfiguration('agentbridge');
+  return {
+    language: normalizeVoiceLanguage(cfg.get<unknown>('voiceLanguage', 'auto')),
+    model: normalizeVoiceModel(cfg.get<unknown>('voiceModel', 'base')),
+    maxDurationSeconds: normalizeVoiceMaxDuration(cfg.get<unknown>('voiceMaxDurationSeconds', 180)),
+    source: cfg.get<string>('voiceSource', '').trim() || undefined,
+  };
+}
 
 function readBridgeConfig(): BridgeConfig {
   const cfg = vscode.workspace.getConfiguration('agentbridge');
@@ -185,12 +201,37 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     return { codexModels: cachedCodexModels, heliumModels: cachedHeliumModels };
   };
 
+  const voiceService = new VoiceService({
+    globalStoragePath: storagePath,
+    extensionPath: context.extensionPath,
+    getConfig: readVoiceConfig,
+    getActiveSessionId: () => orchestrator.getSessionId(),
+    getExcludedRoots: () => (vscode.workspace.workspaceFolders ?? []).map((f) => f.uri.fsPath),
+    getRemoteName: () => vscode.env.remoteName || null,
+    isWorkspaceTrusted: () => vscode.workspace.isTrusted === true,
+    confirmSetupDownload: async ({ model, estimatedDownloadMb, storageDir }) => {
+      const choice = await vscode.window.showInformationMessage(
+        `Set up local Whisper dictation (${model})?`,
+        {
+          modal: true,
+          detail:
+            `One-time setup: approximately ${estimatedDownloadMb} MB on disk (pinned faster-whisper Python packages from PyPI and the multilingual "${model}" model from Hugging Face).\n\n` +
+            `Storage: isolated Python environment and model cache inside:\n${storageDir}\n\n` +
+            `Privacy: no global installs, no API keys, and audio is processed strictly on this device (never uploaded).`,
+        },
+        'Download & Set Up'
+      );
+      return choice === 'Download & Set Up';
+    },
+  });
+
   const sidebarProvider = new AgentBridgeSidebarProvider({
     extensionUri: context.extensionUri,
     orchestrator,
     telemetry: telemetryStore,
     usageManager,
     promptStore,
+    voiceService,
     refreshModels: refreshModelsAndQuotas,
     getDiscoveredModels: () => ({
       codexModels: cachedCodexModels,
@@ -311,6 +352,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           // keep existing
         }
         sidebarProvider.pushFullState();
+        sidebarProvider.pushVoiceState();
+        if (
+          e.affectsConfiguration('agentbridge.voiceModel') ||
+          e.affectsConfiguration('agentbridge.voiceSource')
+        ) {
+          void voiceService.refreshStatus();
+        }
       }
     })
   );
@@ -329,6 +377,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }),
     vscode.commands.registerCommand('agentbridge.newSession', () => {
       orchestrator.resetSession();
+    }),
+    vscode.commands.registerCommand('agentbridge.toggleDictation', async () => {
+      await vscode.commands.executeCommand('agentbridge.sidebarView.focus');
+      await sidebarProvider.toggleDictation();
+    }),
+    vscode.commands.registerCommand('agentbridge.cancelDictation', () => {
+      sidebarProvider.cancelDictation();
     }),
     vscode.commands.registerCommand('agentbridge.refreshModels', async () => {
       await refreshModelsAndQuotas();
@@ -443,6 +498,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push({
     dispose: () => {
       clearInterval(quotaInterval);
+      voiceService.dispose();
+      sidebarProvider.dispose();
       orchestrator.dispose();
       codexClient.dispose();
       telemetryStore.dispose();

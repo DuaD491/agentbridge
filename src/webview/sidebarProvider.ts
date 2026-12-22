@@ -21,6 +21,12 @@ import {
   AgentPromptRole,
   PromptStore,
 } from '../prompts/promptStore.js';
+import {
+  normalizeVoiceLanguage,
+  normalizeVoiceMaxDuration,
+  normalizeVoiceModel,
+  VoiceService,
+} from '../voice/index.js';
 import { buildWebviewHtml } from './webviewHtml.js';
 
 const execFileAsync = promisify(execFile);
@@ -247,6 +253,9 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     heliumModels: DiscoveredModel[];
   };
   private startupWarnings: string[];
+  private voiceService?: VoiceService;
+  private lastKnownSessionId: string | null = null;
+  private viewDisposables: vscode.Disposable[] = [];
   private managedTerminals = new Map<vscode.Terminal, ManagedTerminalEntry>();
   private terminalDisposables: vscode.Disposable[] = [];
   private terminalHooksRegistered = false;
@@ -257,6 +266,7 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     telemetry: TelemetryStore;
     usageManager: ActiveUsageManager;
     promptStore: PromptStore;
+    voiceService?: VoiceService;
     refreshModels: () => Promise<{
       codexModels: DiscoveredModel[];
       heliumModels: DiscoveredModel[];
@@ -272,11 +282,19 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     this.telemetry = params.telemetry;
     this.usageManager = params.usageManager;
     this.promptStore = params.promptStore;
+    this.voiceService = params.voiceService;
     this.refreshModels = params.refreshModels;
     this.getDiscoveredModels = params.getDiscoveredModels;
     this.startupWarnings = params.startupWarnings;
 
+    this.lastKnownSessionId = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '') || null;
+
     this.orchestrator.on('stateChanged', () => {
+      const nextSid = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '') || null;
+      if (this.lastKnownSessionId && nextSid && this.lastKnownSessionId !== nextSid) {
+        this.voiceService?.handleSessionChange(nextSid);
+      }
+      this.lastKnownSessionId = nextSid;
       this.pushStateOnly();
     });
 
@@ -287,6 +305,20 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     this.usageManager.on('quotaUpdated', () => {
       this.pushStateOnly();
     });
+
+    if (this.voiceService) {
+      this.voiceService.on('stateChanged', (snap) => {
+        this.pushVoiceState(snap);
+      });
+      this.voiceService.on('meter', (meter) => {
+        if (!this.view) return;
+        void this.view.webview.postMessage({ type: 'voiceMeter', meter });
+      });
+      this.voiceService.on('transcript', (transcript) => {
+        if (!this.view) return;
+        void this.view.webview.postMessage({ type: 'voiceTranscript', transcript });
+      });
+    }
 
     this.registerTerminalHooks();
   }
@@ -321,13 +353,45 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
   }
 
   public dispose(): void {
+    this.voiceService?.handleWebviewHidden();
+    while (this.viewDisposables.length > 0) {
+      this.viewDisposables.pop()?.dispose();
+    }
     while (this.terminalDisposables.length > 0) {
       this.terminalDisposables.pop()?.dispose();
     }
     this.managedTerminals.clear();
   }
 
+  public pushVoiceState(snap?: ReturnType<VoiceService['getSnapshot']>): void {
+    if (!this.view || !this.voiceService) return;
+    void this.view.webview.postMessage({
+      type: 'voiceState',
+      voice: snap ?? this.voiceService.getSnapshot(),
+    });
+  }
+
+  public async toggleDictation(): Promise<void> {
+    if (!this.voiceService) return;
+    const sessionId = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '');
+    // Signal webview to switch to Conversation tab and snapshot caret before recording starts.
+    if (this.view) {
+      void this.view.webview.postMessage({
+        type: 'voiceCommandToggle',
+        sessionId,
+      });
+    }
+    await this.voiceService.toggleDictation(sessionId);
+  }
+
+  public cancelDictation(): void {
+    this.voiceService?.cancel('command');
+  }
+
   public resolveWebviewView(webviewView: vscode.WebviewView): void {
+    while (this.viewDisposables.length > 0) {
+      this.viewDisposables.pop()?.dispose();
+    }
     this.view = webviewView;
     webviewView.webview.options = {
       enableScripts: true,
@@ -336,17 +400,43 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = buildWebviewHtml(webviewView.webview, this.extensionUri);
 
-    webviewView.webview.onDidReceiveMessage(async (msg) => {
-      try {
-        await this.handleWebviewMessage(msg);
-      } catch (err) {
-        vscode.window.showErrorMessage(
-          `AgentBridge: ${err instanceof Error ? err.message : String(err)}`
-        );
-      }
-    });
+    this.viewDisposables.push(
+      webviewView.webview.onDidReceiveMessage(async (msg) => {
+        try {
+          await this.handleWebviewMessage(msg);
+        } catch (err) {
+          vscode.window.showErrorMessage(
+            `AgentBridge: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
+      })
+    );
+
+    if (typeof webviewView.onDidChangeVisibility === 'function') {
+      this.viewDisposables.push(
+        webviewView.onDidChangeVisibility(() => {
+          if (!webviewView.visible) {
+            this.voiceService?.handleWebviewHidden();
+          } else {
+            this.pushVoiceState();
+          }
+        })
+      );
+    }
+
+    if (typeof webviewView.onDidDispose === 'function') {
+      this.viewDisposables.push(
+        webviewView.onDidDispose(() => {
+          this.voiceService?.handleWebviewHidden();
+          if (this.view === webviewView) {
+            this.view = undefined;
+          }
+        })
+      );
+    }
 
     this.pushFullState();
+    this.pushVoiceState();
   }
 
   private getWorkspaceFolders(): readonly vscode.WorkspaceFolder[] {
@@ -1031,6 +1121,56 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
       case 'ready': {
         this.pushFullState();
         void this.refreshCodexThreads();
+        if (this.voiceService) {
+          this.pushVoiceState();
+          void this.voiceService.refreshStatus();
+        }
+        break;
+      }
+      case 'voiceRefresh': {
+        if (this.voiceService) {
+          await this.voiceService.refreshStatus();
+        }
+        break;
+      }
+      case 'voiceToggle': {
+        if (!this.voiceService) break;
+        const activeSid = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '');
+        const reqSid = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : activeSid;
+        if (reqSid !== activeSid) {
+          this.pushVoiceState();
+          break;
+        }
+        await this.voiceService.toggleDictation(activeSid);
+        break;
+      }
+      case 'voiceStart': {
+        if (!this.voiceService) break;
+        const activeSid = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '');
+        const reqSid = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : activeSid;
+        if (reqSid !== activeSid) {
+          this.pushVoiceState();
+          break;
+        }
+        await this.voiceService.startDictation(activeSid);
+        break;
+      }
+      case 'voiceStop': {
+        if (!this.voiceService) break;
+        await this.voiceService.stopDictation();
+        break;
+      }
+      case 'voiceCancel': {
+        this.voiceService?.cancel('user');
+        break;
+      }
+      case 'voiceSetup': {
+        if (!this.voiceService) break;
+        await this.voiceService.startSetup({ confirmed: msg.confirmed === true });
+        break;
+      }
+      case 'voiceDismissError': {
+        this.voiceService?.dismissError();
         break;
       }
       case 'refreshCodexThreads': {
@@ -1153,6 +1293,10 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
           'reviewerPriorityOrder',
           'solModel',
           'heliumSkipPermissions',
+          'voiceLanguage',
+          'voiceModel',
+          'voiceMaxDurationSeconds',
+          'voiceSource',
         ]);
         if (!allowed.has(key)) return;
         const cfg = vscode.workspace.getConfiguration('agentbridge');
@@ -1165,9 +1309,20 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
                 ? Boolean(msg.value)
                 : key === 'reviewerPriorityOrder'
                   ? normalizeReviewerPriorityOrder(msg.value)
-                  : msg.value;
+                  : key === 'voiceLanguage'
+                    ? normalizeVoiceLanguage(msg.value)
+                    : key === 'voiceModel'
+                      ? normalizeVoiceModel(msg.value)
+                      : key === 'voiceMaxDurationSeconds'
+                        ? normalizeVoiceMaxDuration(msg.value)
+                        : key === 'voiceSource'
+                          ? String(msg.value || '').trim()
+                          : msg.value;
         await cfg.update(key, value, vscode.ConfigurationTarget.Global);
         this.pushStateOnly();
+        if (key === 'voiceLanguage' || key === 'voiceModel' || key === 'voiceMaxDurationSeconds' || key === 'voiceSource') {
+          this.pushVoiceState();
+        }
         break;
       }
     }

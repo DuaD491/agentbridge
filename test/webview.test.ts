@@ -321,6 +321,7 @@ function createWebviewHarness() {
 
   const postedMessages: any[] = [];
   const windowListeners = new Map<string, Array<(e: any) => void>>();
+  const docListeners = new Map<string, Array<(e: any) => void>>();
   let nextTimerId = 1;
   const timers = new Map<number, () => void>();
 
@@ -329,6 +330,11 @@ function createWebviewHarness() {
     createElement: (tag: string) => new FakeElement(tag),
     querySelector: () => new FakeElement('div'),
     querySelectorAll: () => [],
+    addEventListener: (type: string, cb: (e: any) => void) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(cb);
+      docListeners.set(type, list);
+    },
   };
 
   const sandbox = {
@@ -421,7 +427,14 @@ function createWebviewHarness() {
     sendMessage(msg);
   };
 
-  return { html, byId, paneChat, timeline, postedMessages, sendState, sendMessage, flushTimers, pendingTimerCount: () => timers.size };
+  const sendDocKey = (key: string) => {
+    const ev = { key, preventDefault: () => {} };
+    for (const cb of docListeners.get('keydown') ?? []) {
+      cb(ev);
+    }
+  };
+
+  return { html, byId, paneChat, timeline, postedMessages, sendState, sendMessage, sendDocKey, flushTimers, pendingTimerCount: () => timers.size };
 }
 
 test('Webview HTML preserves CSP, nonce, and restricts Astra effort dropdown to low/medium/high', () => {
@@ -888,6 +901,9 @@ function loadSidebarProviderClass(vscodeStub: any): any {
     }
     if (id === './webviewHtml.js') {
       return { buildWebviewHtml: () => '<!DOCTYPE html><html></html>' };
+    }
+    if (id === '../voice/index.js') {
+      return require('../src/voice/index.js');
     }
     return require(id);
   };
@@ -1739,6 +1755,206 @@ test('AgentBridgeSidebarProvider validates workspace file references against tra
   } finally {
     fs.rmSync(tmpBase, { recursive: true, force: true });
   }
+});
+
+test('Webview voice UI: mic button beside Send, recording meter/elapsed, Escape cancel, setup consent, and draft-safe insertion', () => {
+  const { html, byId, postedMessages, sendState, sendMessage, sendDocKey } = createWebviewHarness();
+
+  // Mic button exists beside Send with accessible attributes
+  assert.match(html, /id="voiceMicBtn"[\s\S]*?id="sendBtn"/);
+  assert.match(html, /id="selVoiceLanguage"/);
+  assert.match(html, /id="selVoiceModel"/);
+
+  const micBtn = byId.get('voiceMicBtn')!;
+  const sendBtn = byId.get('sendBtn')!;
+  const panel = byId.get('voicePanel')!;
+  const input = byId.get('promptInput') as any;
+  const meterFill = byId.get('voiceMeterFill')!;
+  const elapsedEl = byId.get('voiceElapsed')!;
+  const actionsRow = byId.get('voiceActionsRow')!;
+
+  sendState({ sessionId: 'sess-v1' });
+
+  // Setup required discloses download and triggers voiceSetup (never downloads automatically)
+  sendMessage({
+    type: 'voiceState',
+    voice: {
+      phase: 'setup_required',
+      requestId: null,
+      sessionId: null,
+      language: 'auto',
+      model: 'base',
+      maxDurationSeconds: 180,
+      elapsedMs: 0,
+      level: 0,
+      peak: 0,
+      sourceName: null,
+      backendLabel: 'WSLg PulseAudio (parec)',
+      setup: {
+        installed: false,
+        storageDir: '/home/user/.vscode/globalStorage/voice',
+        estimatedDownloadMb: 390,
+        stage: null,
+        progressMessage: null,
+      },
+      availability: { available: true, isWsl: true, isRemoteHost: false, remoteName: 'wsl', guidance: null },
+      error: null,
+      statusMessage: null,
+    },
+  });
+  assert.equal(panel.classList.contains('visible'), true);
+  assert.match(byId.get('voiceDetail')!.textContent, /One-time setup/i);
+  assert.match(byId.get('voiceDetail')!.textContent, /stays on this device/i);
+  const setupBtn = actionsRow.children.find((c) => c.textContent === 'Set Up Voice');
+  assert.ok(setupBtn, 'Set Up Voice button must be rendered');
+  setupBtn.click();
+  assert.equal(postedMessages.at(-1)?.type, 'voiceSetup');
+  assert.equal(postedMessages.at(-1)?.confirmed, false);
+
+  // Typing and sending remain usable when voice is unavailable
+  sendMessage({
+    type: 'voiceState',
+    voice: {
+      phase: 'unavailable',
+      requestId: null,
+      sessionId: null,
+      language: 'auto',
+      model: 'base',
+      maxDurationSeconds: 180,
+      elapsedMs: 0,
+      level: 0,
+      peak: 0,
+      sourceName: null,
+      backendLabel: 'Unavailable',
+      setup: { installed: false, storageDir: '/x', estimatedDownloadMb: 390, stage: null, progressMessage: null },
+      availability: { available: false, isWsl: false, isRemoteHost: true, remoteName: 'ssh-remote', guidance: 'No bridge.' },
+      error: { code: 'REMOTE_NO_BRIDGE', message: 'Remote host has no bridge.', guidance: 'No bridge.', retryable: true },
+      statusMessage: null,
+    },
+  });
+  assert.equal(sendBtn.disabled, false);
+  input.value = 'typed message still works';
+  sendBtn.click();
+  assert.equal(postedMessages.at(-1)?.type, 'sendPrompt');
+  assert.equal(postedMessages.at(-1)?.text, 'typed message still works');
+
+  // Start recording with existing draft and caret at end
+  input.value = 'Initial draft';
+  input.selectionStart = 13;
+  input.selectionEnd = 13;
+  input.focused = false;
+  input.focus = () => {
+    input.focused = true;
+  };
+  input.setSelectionRange = (s: number, e: number) => {
+    input.selectionStart = s;
+    input.selectionEnd = e;
+  };
+
+  sendMessage({
+    type: 'voiceState',
+    voice: {
+      phase: 'idle',
+      requestId: null,
+      sessionId: null,
+      language: 'de',
+      model: 'base',
+      maxDurationSeconds: 180,
+      elapsedMs: 0,
+      level: 0,
+      peak: 0,
+      sourceName: 'RDPSource',
+      backendLabel: 'WSLg PulseAudio (parec)',
+      setup: { installed: true, storageDir: '/x', estimatedDownloadMb: 390, stage: null, progressMessage: null },
+      availability: { available: true, isWsl: true, isRemoteHost: false, remoteName: 'wsl', guidance: null },
+      error: null,
+      statusMessage: null,
+    },
+  });
+  micBtn.click();
+  assert.equal(postedMessages.at(-1)?.type, 'voiceStart');
+  assert.equal(postedMessages.at(-1)?.sessionId, 'sess-v1');
+
+  // Recording state shows indicator, elapsed time, and real meter updates
+  sendMessage({
+    type: 'voiceState',
+    voice: {
+      phase: 'recording',
+      requestId: 'voice-1',
+      sessionId: 'sess-v1',
+      language: 'de',
+      model: 'base',
+      maxDurationSeconds: 180,
+      elapsedMs: 0,
+      level: 0,
+      peak: 0,
+      sourceName: 'RDPSource',
+      backendLabel: 'WSLg PulseAudio (parec)',
+      setup: { installed: true, storageDir: '/x', estimatedDownloadMb: 390, stage: null, progressMessage: null },
+      availability: { available: true, isWsl: true, isRemoteHost: false, remoteName: 'wsl', guidance: null },
+      error: null,
+      statusMessage: 'Recording locally...',
+    },
+  });
+  assert.equal(panel.classList.contains('recording'), true);
+  assert.equal(micBtn.getAttribute('aria-pressed'), 'true');
+  sendMessage({
+    type: 'voiceMeter',
+    meter: { requestId: 'voice-1', sessionId: 'sess-v1', level: 0.72, peak: 0.85, elapsedMs: 4200 },
+  });
+  assert.equal(meterFill.style.width, '72%');
+  assert.equal(elapsedEl.textContent, '0:04');
+
+  // Stale meter event from another session is ignored
+  sendMessage({
+    type: 'voiceMeter',
+    meter: { requestId: 'voice-1', sessionId: 'sess-other', level: 0.99, peak: 0.99, elapsedMs: 99000 },
+  });
+  assert.equal(meterFill.style.width, '72%');
+
+  // Escape cancels active recording
+  sendDocKey('Escape');
+  assert.equal(postedMessages.at(-1)?.type, 'voiceCancel');
+
+  // Clicking Stop while recording posts voiceStop
+  micBtn.click();
+  assert.equal(postedMessages.at(-1)?.type, 'voiceStop');
+
+  // Transcript from stale session is ignored
+  const sentBefore = postedMessages.filter((m) => m.type === 'sendPrompt').length;
+  sendMessage({
+    type: 'voiceTranscript',
+    transcript: {
+      requestId: 'voice-1',
+      sessionId: 'sess-wrong',
+      text: 'should be rejected',
+      language: 'en',
+      languageProbability: 0.99,
+      durationSeconds: 2,
+      noSpeech: false,
+    },
+  });
+  assert.equal(input.value, 'Initial draft');
+
+  // User edits draft while transcribing -> edits preserved, inserted at current caret, no auto-send!
+  input.value = 'Edited draft here';
+  input.selectionStart = 12;
+  input.selectionEnd = 12;
+  sendMessage({
+    type: 'voiceTranscript',
+    transcript: {
+      requestId: 'voice-1',
+      sessionId: 'sess-v1',
+      text: 'spoken words',
+      language: 'en',
+      languageProbability: 0.98,
+      durationSeconds: 2,
+      noSpeech: false,
+    },
+  });
+  assert.equal(input.value, 'Edited draft spoken words here');
+  assert.equal(input.focused, true);
+  assert.equal(postedMessages.filter((m) => m.type === 'sendPrompt').length, sentBefore);
 });
 
 test('Webview styles clickable workspace file references with link blue and no underline while preserving external links and inline code formatting', () => {

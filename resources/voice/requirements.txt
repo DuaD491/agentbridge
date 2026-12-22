@@ -1,0 +1,8 @@
+# Pinned compatible packages for AgentBridge local CPU Whisper dictation.
+# Installed strictly inside an extension-managed virtualenv in globalStorageUri.
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+numpy==2.2.6
+huggingface-hub==0.36.0
+onnxruntime==1.23.2
+tokenizers==0.22.1

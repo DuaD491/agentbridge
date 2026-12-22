@@ -8,4 +8,8 @@ node_modules/**
 tsconfig*.json
 .gitignore
 docs/screenshots/**
+**/__pycache__/**
+**/*.py[cod]
+resources/voice/venv/**
+resources/voice/models/**
 *.vsix
