@@ -1,7 +1,25 @@
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type AstraEffort = 'low' | 'medium' | 'high';
+export type AstraThrottleMode = 'alternate_model' | 'lower_effort';
 export type ReviewerEffort = 'low' | 'medium' | 'high';
 export type ReviewerEffortMode = 'exact' | 'downgraded' | 'higher_only' | 'fixed';
+
+export interface AstraPlanTargetDecision {
+  modelId: string;
+  displayLabel: string;
+  effort: AstraEffort;
+  requestedModelId: string;
+  requestedEffort: AstraEffort;
+  throttleMode: AstraThrottleMode;
+  throttleModelId: string;
+  throttleEffort: AstraEffort;
+  reserveActive: boolean;
+  usedAlternateModel: boolean;
+  usedLowerEffort: boolean;
+  fallbackToPrimaryLow: boolean;
+  fallbackReason: string | null;
+  reason: string | null;
+}
 
 export type ReviewerStrategy = 'auto' | 'sonnet' | 'neon' | 'sol';
 export type ReviewerFamily = 'sonnet' | 'neon' | 'sol';
@@ -245,6 +263,7 @@ export interface ChatTimelineEntry {
   reviewerLabel?: string;
   routingReason?: string;
   effort?: string;
+  planningEffort?: string;
   taskId?: string;
   optionalNotes?: string[];
   docsUpdated?: UpdatedDocEntry[];

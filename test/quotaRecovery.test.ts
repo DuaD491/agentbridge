@@ -2917,3 +2917,111 @@ test('Antigravity catalog selection prefers requested tier over hardcoded Neon H
   assert.equal(solThrottled.effortMode, 'downgraded');
   assert.match(solThrottled.reason, /throttled high -> medium/);
 });
+
+test('Confirmed Codex exhaustion/block skips alternate Codex throttle planner (shared pool) and wait retry resolves live reserve vs recovered primary', async () => {
+  const clock = new DeterministicClock();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-throttle-quota-'));
+  const store = new TelemetryStore(tmpDir);
+
+  let codexUsed5h = 99; // 1% rem -> confirmed exhausted!
+  let codexUsedWk = 30; // 70% rem
+  const codexResetUnix = Math.floor((clock.nowMs + 60_000) / 1000);
+  const codexCalls: Array<{ model?: string; effort?: string }> = [];
+  let agyPlanCalls = 0;
+
+  const codexCatalog: DiscoveredModel[] = [
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+  ];
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: codexUsed5h,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: codexResetUnix,
+        secondaryUsedPct: codexUsedWk,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clock.nowMs + 86_400_000) / 1000),
+      }),
+      readAntigravityUsage: async () => [
+        { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.01, reset_time: new Date(clock.nowMs + 120_000).toISOString() }, { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 }] },
+        { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.01, reset_time: new Date(clock.nowMs + 120_000).toISOString() }, { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8 }] },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  const orch = new AgentBridgeOrchestrator({
+    codex: {
+      async listModels() { return codexCatalog; },
+      async startThread() { return 'astra-thr-1'; },
+      async runTurn<T>(opts: any) {
+        codexCalls.push({ model: opts.model, effort: opts.effort });
+        const out: AstraTurnOutput = { mode: 'chat_only', chat_response: 'Planned on Codex.', delegation: null };
+        return { turnId: `t-${codexCalls.length}`, rawText: '', parsed: out as T, durationMs: 5 };
+      },
+      dispose() {},
+    },
+    helium: {
+      async listModels() { return DISCOVERED_AGY_MODELS; },
+      async runHelium() {
+        return { conversationId: 'h1', status: 'SUCCESS', responseText: 'ok', durationSeconds: 1, stepsSummary: [] };
+      },
+      async runReview<T>() {
+        agyPlanCalls += 1;
+        throw new Error('Should not run Antigravity when all pools exhausted');
+      },
+    },
+    telemetry: store,
+    usageManager,
+    getDiscoveredModels: () => ({ codexModels: codexCatalog, heliumModels: DISCOVERED_AGY_MODELS }),
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      astraThrottleMode: 'alternate_model',
+      astraThrottleModel: 'gpt-6.2-sol',
+      astraThrottleEffort: 'high',
+      heliumModel: 'gemini-helium-high',
+      reviewPassEnabled: true,
+      reviewerEffort: 'medium',
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    now: clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+
+  try {
+    // 1. Codex confirmed exhausted -> MUST enter waiting_for_quota without calling gpt-6.2-sol!
+    await orch.handleUserPrompt('Plan while Codex exhausted', tmpDir);
+    assert.equal(orch.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.equal(codexCalls.length, 0, 'alternate Codex planner shares exhausted pool and must NOT be dispatched');
+    assert.equal(agyPlanCalls, 0);
+    assert.equal(orch.getStateSnapshot().codexPoolExhausted, true);
+
+    // 2. Codex recovers to 20% rem (usable, at/below 25% reserve) -> auto-resume selects gpt-6.2-sol at high!
+    codexUsed5h = 80;
+    await clock.advanceBy(61_000);
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+    assert.deepEqual(codexCalls, [{ model: 'gpt-6.2-sol', effort: 'high' }]);
+
+    // 3. Codex fully recovers above both thresholds -> next turn restores gpt-6.3-astra at medium!
+    codexUsed5h = 20;
+    await orch.handleUserPrompt('Follow-up after full recovery', tmpDir);
+    assert.deepEqual(codexCalls, [
+      { model: 'gpt-6.2-sol', effort: 'high' },
+      { model: 'gpt-6.3-astra', effort: 'medium' },
+    ]);
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

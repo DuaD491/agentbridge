@@ -8,7 +8,12 @@ import { captureBaselineSnapshot, capturePostHeliumDelta } from '../src/drivers/
 import {
   ASTRA_TURN_JSON_SCHEMA,
   clampAstraEffort,
+  DEFAULT_ASTRA_THROTTLE_EFFORT,
+  DEFAULT_ASTRA_THROTTLE_MODE,
+  DEFAULT_ASTRA_THROTTLE_MODEL,
   isValidAstraTurnOutput,
+  normalizeAstraThrottleEffort,
+  normalizeAstraThrottleMode,
   normalizeReviewerEffort,
   parseHeliumReviewEscalation,
   resolveAstraReviewDecision,
@@ -358,6 +363,9 @@ test('End-to-end auto-offload to Sonnet + session tracking & lazy Astra sync', a
   const cfg: BridgeConfig = {
     astraModel: 'gpt-6.3-astra',
     astraEffort: 'medium',
+    astraThrottleMode: 'alternate_model',
+    astraThrottleModel: 'gpt-6.2-sol',
+    astraThrottleEffort: 'high',
     heliumModel: 'gemini-helium-high',
     reviewPassEnabled: true,
     reviewerEffort: 'medium',
@@ -1148,6 +1156,347 @@ test('Shared reviewerEffort setting overrides Astra proposal across preview, pro
       getReviewerEffortTelemetryValue({ effort: 'medium', effortMode: 'fixed', modelId: 'gemini-4-neon' }),
       'fixed'
     );
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Configurable Astra throttle planner switches to gpt-6.2-sol high at reserve, handles modes/unavailability/unknown quota, replans, and restores primary on recovery', async () => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(process.cwd(), 'package.json'), 'utf8')
+  );
+  const props = pkg.contributes.configuration.properties;
+  assert.equal(props['agentbridge.astraModel'].default, 'gpt-6.3-astra');
+  assert.equal(props['agentbridge.astraEffort'].default, 'medium');
+  assert.equal(props['agentbridge.astraThrottleMode'].default, 'alternate_model');
+  assert.deepEqual(props['agentbridge.astraThrottleMode'].enum, ['alternate_model', 'lower_effort']);
+  assert.equal(props['agentbridge.astraThrottleModel'].default, 'gpt-6.2-sol');
+  assert.equal(props['agentbridge.astraThrottleEffort'].default, 'high');
+  assert.deepEqual(props['agentbridge.astraThrottleEffort'].enum, ['low', 'medium', 'high']);
+
+  assert.equal(DEFAULT_ASTRA_THROTTLE_MODE, 'alternate_model');
+  assert.equal(DEFAULT_ASTRA_THROTTLE_MODEL, 'gpt-6.2-sol');
+  assert.equal(DEFAULT_ASTRA_THROTTLE_EFFORT, 'high');
+  assert.equal(normalizeAstraThrottleMode(undefined), 'alternate_model');
+  assert.equal(normalizeAstraThrottleMode('bogus'), 'alternate_model');
+  assert.equal(normalizeAstraThrottleMode('LOWER_EFFORT'), 'lower_effort');
+  assert.equal(normalizeAstraThrottleEffort(undefined), 'high');
+  assert.equal(normalizeAstraThrottleEffort('invalid'), 'high');
+  assert.equal(normalizeAstraThrottleEffort('low'), 'low');
+  assert.equal(normalizeAstraThrottleEffort('medium'), 'medium');
+  assert.equal(normalizeAstraThrottleEffort('xhigh'), 'high');
+  assert.equal(normalizeAstraThrottleEffort('max'), 'high');
+
+  let codexUsed5h = 40; // 60% rem
+  let codexUsedWk = 30; // 70% rem
+  let failCodexLimits = false;
+
+  const codexCatalog: DiscoveredModel[] = [
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6.1-mini', displayName: 'GPT-6.1 Mini', provider: 'codex', efforts: ['low', 'medium'] },
+    { id: 'gpt-6.2-sol-xhigh', displayName: 'GPT-6.2 Sol (xhigh)', provider: 'codex', efforts: ['xhigh'] },
+  ];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => {
+      if (failCodexLimits) throw new Error('rate limit endpoint unavailable');
+      return {
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: codexUsed5h,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: null,
+        secondaryUsedPct: codexUsedWk,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: null,
+      };
+    },
+    readAntigravityUsage: async () => [
+      { name: 'Gemini Models', buckets: [{ id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.9 }, { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 }] },
+      { name: 'Claude and GPT models', buckets: [{ id: '3p-5h', name: '5h', window: '5h', remaining_fraction: 0.9 }, { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.9 }] },
+    ],
+  });
+
+  // 1. Unknown quota MUST NOT trigger throttle switch even when reserve threshold > 50%
+  failCodexLimits = true;
+  const unknownSnap = await usageManager.getQuotaSnapshot(true);
+  assert.equal(unknownSnap.codex.health, 'unknown');
+  const unknownDecision = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    snapshot: unknownSnap,
+    thresholds: { codexSharedReserve5hPct: 80, codexSharedReserveWeeklyPct: 80 },
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(unknownDecision.reserveActive, false);
+  assert.equal(unknownDecision.modelId, 'gpt-6.3-astra');
+  assert.equal(unknownDecision.effort, 'medium');
+  assert.equal(unknownDecision.usedAlternateModel, false);
+  assert.equal(usageManager.resolveAstraEffort('medium', unknownSnap, { codexSharedReserve5hPct: 80 }).effort, 'medium');
+
+  // 2. 5h window AT threshold (25% rem) -> switches to gpt-6.2-sol high (NOT lowered to low)
+  failCodexLimits = false;
+  codexUsed5h = 75; // 25% rem === default 25% threshold
+  codexUsedWk = 30; // 70% rem
+  const at5hSnap = await usageManager.getQuotaSnapshot(true);
+  const d5h = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    snapshot: at5hSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(d5h.reserveActive, true);
+  assert.equal(d5h.usedAlternateModel, true);
+  assert.equal(d5h.modelId, 'gpt-6.2-sol');
+  assert.equal(d5h.effort, 'high');
+  assert.equal(d5h.usedLowerEffort, false);
+  assert.equal(d5h.fallbackToPrimaryLow, false);
+  assert.ok(d5h.reason?.includes('gpt-6.2-sol'));
+
+  // 3. Weekly window AT threshold (20% rem) -> switches to gpt-6.2-sol high
+  codexUsed5h = 30; // 70% rem
+  codexUsedWk = 80; // 20% rem === default 20% threshold
+  const atWkSnap = await usageManager.getQuotaSnapshot(true);
+  const dWk = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    snapshot: atWkSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(dWk.reserveActive, true);
+  assert.equal(dWk.modelId, 'gpt-6.2-sol');
+  assert.equal(dWk.effort, 'high');
+
+  // 4. lower_effort mode retains previous lower-primary-effort behavior
+  const dLower = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    throttleMode: 'lower_effort',
+    throttleModel: 'gpt-6.2-sol',
+    throttleEffort: 'high',
+    snapshot: atWkSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(dLower.reserveActive, true);
+  assert.equal(dLower.usedAlternateModel, false);
+  assert.equal(dLower.usedLowerEffort, true);
+  assert.equal(dLower.modelId, 'gpt-6.3-astra');
+  assert.equal(dLower.effort, 'low');
+
+  // 5. Unavailable configured model -> safe primary Low fallback with clear reason
+  const dMissing = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    throttleMode: 'alternate_model',
+    throttleModel: 'gpt-missing-model',
+    throttleEffort: 'high',
+    snapshot: atWkSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(dMissing.fallbackToPrimaryLow, true);
+  assert.equal(dMissing.usedAlternateModel, false);
+  assert.equal(dMissing.modelId, 'gpt-6.3-astra');
+  assert.equal(dMissing.effort, 'low');
+  assert.ok(dMissing.reason?.includes('gpt-missing-model'));
+  assert.ok(dMissing.reason?.includes('unavailable'));
+
+  // 6. Above-high configured throttle variant -> rejected & safely falls back to primary Low
+  const dAbove = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    throttleMode: 'alternate_model',
+    throttleModel: 'gpt-6.2-sol-xhigh',
+    throttleEffort: 'xhigh',
+    snapshot: atWkSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(dAbove.fallbackToPrimaryLow, true);
+  assert.equal(dAbove.modelId, 'gpt-6.3-astra');
+  assert.equal(dAbove.effort, 'low');
+  assert.ok(dAbove.reason?.includes('high effort ceiling'));
+
+  // 7. Discovered throttle model lacking 'high' -> downgrades honestly to supported 'medium' (never above high)
+  const dCapEffort = usageManager.resolveAstraPlanTarget({
+    primaryModel: 'gpt-6.3-astra',
+    primaryEffort: 'medium',
+    throttleMode: 'alternate_model',
+    throttleModel: 'gpt-6.1-mini',
+    throttleEffort: 'xhigh',
+    snapshot: atWkSnap,
+    discoveredCodexModels: codexCatalog,
+  });
+  assert.equal(dCapEffort.usedAlternateModel, true);
+  assert.equal(dCapEffort.modelId, 'gpt-6.1-mini');
+  assert.equal(dCapEffort.effort, 'medium');
+  assert.ok(dCapEffort.reason?.includes('lacks high effort'));
+
+  // 8. End-to-end: switch on reserve (planning + replanning + review off) -> recover primary on same thread + telemetry + Sol reviewer unchanged
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-throttle-e2e-'));
+  const store = new TelemetryStore(tmpDir);
+  const startCalls: Array<{ model: string; sandbox?: string; devInstr?: string }> = [];
+  const turnCalls: Array<{ threadId: string; model?: string; effort?: string; allowWorkspaceWrite?: boolean; hasSchema: boolean; text: string }> = [];
+  const reviewerSolCalls: Array<{ model?: string; effort?: string }> = [];
+  const progressSeen: string[] = [];
+  let reviewPassEnabled = false;
+  let nextMode: 'chat_only' | 'delegate_to_helium' = 'delegate_to_helium';
+  let rejectOnce = true;
+
+  const orch = new AgentBridgeOrchestrator({
+    codex: {
+      async listModels() { return codexCatalog; },
+      async startThread(opts) {
+        if (opts.ephemeral) {
+          reviewerSolCalls.push({ model: opts.model });
+          return 'sol-rev-thread';
+        }
+        startCalls.push({ model: opts.model, sandbox: opts.sandbox, devInstr: opts.developerInstructions });
+        return 'astra-shared-thread';
+      },
+      async runTurn<T>(opts: any) {
+        if (opts.threadId === 'sol-rev-thread') {
+          reviewerSolCalls[reviewerSolCalls.length - 1].effort = opts.effort;
+          const v: SolVerdictOutput = rejectOnce
+            ? {
+                approved: false,
+                max_gravity: 'medium',
+                final_user_response: null,
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: 'Need better guard',
+                issues: [{ id: 'I1', gravity: 'medium', category: 'future_landmine', subcategory: 'logic_bug', file: 'src/a.ts', start_line: 1, end_line: 1, why_it_matters: 'Null guard', suggested_fix: 'Check null' }],
+              }
+            : {
+                approved: true,
+                max_gravity: 'none',
+                final_user_response: 'Approved.',
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: null,
+                issues: [],
+              };
+          rejectOnce = false;
+          return { turnId: 'ts', rawText: '', parsed: v as T, durationMs: 1 };
+        }
+        turnCalls.push({
+          threadId: opts.threadId,
+          model: opts.model,
+          effort: opts.effort,
+          allowWorkspaceWrite: opts.allowWorkspaceWrite,
+          hasSchema: Boolean(opts.outputSchema),
+          text: opts.text,
+        });
+        opts.onProgress?.('planning...');
+        const out: AstraTurnOutput =
+          nextMode === 'chat_only'
+            ? { mode: 'chat_only', chat_response: 'Chat reply.', delegation: null }
+            : {
+                mode: 'delegate_to_helium',
+                chat_response: 'Delegating work.',
+                delegation: {
+                  task_title: 'Task',
+                  review_needed: true,
+                  review_reason: 'Check guard.',
+                  helium_instructions: { objective: 'Edit', target_files: ['src/a.ts'], invariants_to_preserve: [], verification_commands: [] },
+                  sol_verification: { effort: 'medium', must_verify: ['guard'], summary_instructions: 'sum' },
+                },
+              };
+        return { turnId: `ta-${turnCalls.length}`, rawText: '', parsed: out as T, durationMs: 1 };
+      },
+      dispose() {},
+    },
+    helium: {
+      async listModels() { return []; },
+      async runHelium() {
+        return { conversationId: 'h1', status: 'SUCCESS', responseText: 'Helium summary.', durationSeconds: 1, stepsSummary: [] };
+      },
+    },
+    telemetry: store,
+    usageManager,
+    getDiscoveredModels: () => ({ codexModels: codexCatalog, heliumModels: [] }),
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      astraThrottleMode: 'alternate_model',
+      astraThrottleModel: 'gpt-6.2-sol',
+      astraThrottleEffort: 'high',
+      heliumModel: 'gemini-helium-high',
+      reviewPassEnabled,
+      reviewerEffort: 'medium',
+      reviewerStrategy: 'sol',
+      reviewerPriorityOrder: ['sol', 'sonnet', 'neon'],
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+      thresholds: DEFAULT_USAGE_THRESHOLDS,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/a.ts'], statusShort: '', diffText: '+a', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  orch.on('stateChanged', (snap) => {
+    if (snap.liveActivity) progressSeen.push(snap.liveActivity);
+  });
+
+  try {
+    // Turn 1: Reserve active + review DISABLED -> switches to gpt-6.2-sol high, creates thread read-only with Astra prompt, queues sync note
+    codexUsed5h = 80; // 20% rem <= 25%
+    codexUsedWk = 50; // 50% rem
+    await orch.handleUserPrompt('First task while throttled', tmpDir);
+
+    assert.equal(startCalls.length, 1);
+    assert.equal(startCalls[0].model, 'gpt-6.2-sol');
+    assert.equal(startCalls[0].sandbox, 'read-only');
+    assert.ok(startCalls[0].devInstr?.includes('You are Astra'), 'must preserve Astra planning prompt, not reviewer prompt');
+    assert.equal(turnCalls[0].model, 'gpt-6.2-sol');
+    assert.equal(turnCalls[0].effort, 'high');
+    assert.equal(turnCalls[0].hasSchema, true);
+    assert.equal(turnCalls[0].allowWorkspaceWrite, undefined);
+    assert.ok(progressSeen.some((p) => p.includes('gpt-6.2-sol') && p.includes('high')));
+    const plan1 = orch.getStateSnapshot().timeline.find((e) => e.kind === 'plan_handoff')!;
+    assert.equal(plan1.model, 'gpt-6.2-sol');
+    assert.equal(plan1.planningEffort, 'high');
+    assert.ok(plan1.routingReason?.includes('gpt-6.2-sol'));
+
+    // Turn 2: Review ENABLED + reviewer Sol pinned at medium (stays medium!) -> rejection -> replan (astra_escalation) still uses gpt-6.2-sol high on SAME thread and receives pending sync note from Turn 1
+    reviewPassEnabled = true;
+    await orch.handleUserPrompt('Second task with Sol review', tmpDir);
+    assert.equal(turnCalls[1].threadId, 'astra-shared-thread');
+    assert.equal(turnCalls[1].model, 'gpt-6.2-sol');
+    assert.equal(turnCalls[1].effort, 'high');
+    assert.ok(turnCalls[1].text.includes('completed without independent review'), 'pending sync note must be delivered across switch');
+    assert.equal(reviewerSolCalls[0].model, 'gpt-6.2-sol');
+    assert.equal(reviewerSolCalls[0].effort, 'medium', 'Sol reviewer remains independently at medium');
+
+    // Replan while still in reserve
+    await orch.handleIntervention('astra', 'Replan to handle null');
+    assert.equal(turnCalls[2].threadId, 'astra-shared-thread');
+    assert.equal(turnCalls[2].model, 'gpt-6.2-sol');
+    assert.equal(turnCalls[2].effort, 'high');
+    assert.equal(reviewerSolCalls[1].effort, 'medium');
+
+    // Turn 3: Both windows recover (>25% 5h and >20% weekly) -> restores primary gpt-6.3-astra medium on SAME thread
+    codexUsed5h = 30; // 70% rem
+    codexUsedWk = 30; // 70% rem
+    nextMode = 'chat_only';
+    await orch.handleUserPrompt('Follow-up after recovery', tmpDir);
+    assert.equal(turnCalls[3].threadId, 'astra-shared-thread');
+    assert.equal(turnCalls[3].model, 'gpt-6.3-astra');
+    assert.equal(turnCalls[3].effort, 'medium');
+    assert.ok(turnCalls[3].text.includes('succeeded'), 'pending sync note must be delivered on return to primary');
+
+    const bundle = await store.exportBundle();
+    const planningTurns = (bundle.agentTurns as any[]).filter(
+      (t) => t.stage === 'astra_planning' || t.stage === 'astra_escalation'
+    );
+    assert.equal(planningTurns.length, 4);
+    assert.ok(planningTurns.every((t) => t.provider === 'codex' && t.used_fallback === 0), 'alternate Codex planner must NOT be marked as Antigravity fallback');
+    assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.2-sol' && t.effort === 'high' && t.stage === 'astra_planning'));
+    assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.2-sol' && t.effort === 'high' && t.stage === 'astra_escalation'));
+    assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.3-astra' && t.effort === 'medium' && t.stage === 'astra_planning'));
   } finally {
     orch.dispose();
     store.dispose();

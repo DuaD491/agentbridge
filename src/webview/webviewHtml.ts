@@ -1347,6 +1347,32 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     </div>
 
     <div class="form-group">
+      <label for="selAstraThrottleMode">Astra Shared-Reserve Behavior</label>
+      <select id="selAstraThrottleMode">
+        <option value="alternate_model">Switch to alternate Codex planner (default: GPT-6.2-Sol High)</option>
+        <option value="lower_effort">Lower primary Astra effort to low</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label for="selAstraThrottleModel">Throttle Planner Model (Codex)</label>
+      <select id="selAstraThrottleModel"></select>
+    </div>
+
+    <div class="form-group">
+      <label for="selAstraThrottleEffort">Throttle Planner Effort</label>
+      <select id="selAstraThrottleEffort">
+        <option value="low">low</option>
+        <option value="medium">medium</option>
+        <option value="high">high</option>
+      </select>
+      <span style="font-size:11px; color:var(--muted); line-height:1.4;" id="astraThrottleHelp">
+        Astra, the throttle planner, and Sol reviewer share the same Codex quota pool. Triggers at or below your configured 5h/weekly reserve thresholds while Codex is usable, and restores primary Astra once both windows recover.
+      </span>
+      <span style="font-size:11px; color:var(--muted); line-height:1.4;" id="astraThrottleStatus"></span>
+    </div>
+
+    <div class="form-group">
       <label for="selHeliumModel">2. Helium — Native Developer Harness (Antigravity)</label>
       <select id="selHeliumModel"></select>
     </div>
@@ -1832,6 +1858,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         item.reviewerLabel || '',
         item.routingReason || '',
         item.effort || '',
+        item.planningEffort || '',
         item.markdown || '',
         item.docsUpdated || null,
         item.optionalNotes || null,
@@ -1851,8 +1878,9 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       const showCopyBtn = canCopyTimelineEntry(item, rawEntryId);
 
       if (item.kind === 'plan_handoff' || item.kind === 'helium_report') {
+        const planEffortTag = item.planningEffort ? ' [' + escapeHtml(item.planningEffort) + ']' : '';
         const badge = item.role === 'astra'
-          ? 'Astra Plan -> Helium (' + escapeHtml(item.model || 'astra') + ' • ' + (item.reviewSkipped ? 'review off' : 'review effort: ' + escapeHtml(item.effort || 'medium')) + ')'
+          ? 'Astra Plan -> Helium (' + escapeHtml(item.model || 'astra') + planEffortTag + ' • ' + (item.reviewSkipped ? 'review off' : 'review effort: ' + escapeHtml(item.effort || 'medium')) + ')'
           : escapeHtml(item.title || 'Helium Execution');
         const stepCopyLabel = item.role === 'astra'
           ? 'Astra plan'
@@ -1864,13 +1892,24 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
           sessionId,
           entryId: rawEntryId,
         };
+        let stepRoutingHtml = '';
+        if (item.routingReason) {
+          const routingOpen = getDisclosureOpen(sessionId, entryKey, 'routing', false) ? ' open' : '';
+          stepRoutingHtml = '<details' + routingOpen +
+            ' data-session-id="' + sidAttr + '"' +
+            ' data-entry-id="' + eidAttr + '"' +
+            ' data-disclosure-kind="routing"' +
+            ' style="margin-top:6px;font-size:10.5px;color:var(--muted);"><summary>Usage routing reason</summary><div style="margin-top:3px;">' + escapeHtml(item.routingReason) + '</div></details>';
+        }
         const detailsHtml = '<details class="compact-step"' + stepOpen +
           (showCopyBtn ? '' : ' data-timeline-key="' + eidAttr + '"') +
           ' data-session-id="' + sidAttr + '"' +
           ' data-entry-id="' + eidAttr + '"' +
           ' data-disclosure-kind="step">' +
           '<summary' + (showCopyBtn ? ' class="has-copy-btn"' : '') + '>' + badge + '</summary>' +
-          '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown, mdOpts) + '</div></details>';
+          '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown, mdOpts) + '</div>' +
+          stepRoutingHtml +
+          '</details>';
         if (!showCopyBtn) return detailsHtml;
         return '<div class="compact-step-wrap" data-timeline-key="' + eidAttr + '">' +
           detailsHtml +
@@ -2785,6 +2824,24 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     document.getElementById('selAstraEffort').addEventListener('change', (e) => {
       vscode.postMessage({ type: 'updateSetting', key: 'astraEffort', value: e.target.value });
     });
+    const selAstraThrottleModeEl = document.getElementById('selAstraThrottleMode');
+    if (selAstraThrottleModeEl) {
+      selAstraThrottleModeEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'astraThrottleMode', value: e.target.value });
+      });
+    }
+    const selAstraThrottleModelEl = document.getElementById('selAstraThrottleModel');
+    if (selAstraThrottleModelEl) {
+      selAstraThrottleModelEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'astraThrottleModel', value: e.target.value });
+      });
+    }
+    const selAstraThrottleEffortEl = document.getElementById('selAstraThrottleEffort');
+    if (selAstraThrottleEffortEl) {
+      selAstraThrottleEffortEl.addEventListener('change', (e) => {
+        vscode.postMessage({ type: 'updateSetting', key: 'astraThrottleEffort', value: e.target.value });
+      });
+    }
     document.getElementById('selHeliumModel').addEventListener('change', (e) => {
       vscode.postMessage({ type: 'updateSetting', key: 'heliumModel', value: e.target.value });
     });
@@ -2818,13 +2875,57 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       if (currentVal) selectEl.value = currentVal;
     }
 
-    function normalizeEffortSetting(raw) {
-      if (typeof raw !== 'string') return 'medium';
+    function isAboveHighVariantClient(m) {
+      const reId = /(?:^|[-_\\s.])(?:x[\\s_-]*high|extra[\\s_-]*high|max)(?:$|[-_\\s.])/i;
+      const reName = /(?:\\b(?:x[\\s_-]*high|extra[\\s_-]*high|max)\\b|\\((?:x[\\s_-]*high|extra[\\s_-]*high|max)\\))/i;
+      const id = typeof m === 'string' ? m : (m && m.id ? m.id : '');
+      const name = m && typeof m !== 'string' && m.displayName ? m.displayName : '';
+      return reId.test(id) || Boolean(name && reName.test(name));
+    }
+
+    function populateThrottleModelSelect(selectEl, codexModels, currentVal) {
+      if (!selectEl) return;
+      const discovered = Array.isArray(codexModels)
+        ? codexModels.filter((m) => !m.provider || m.provider === 'codex')
+        : [];
+      const eligible = discovered.filter((m) => !isAboveHighVariantClient(m));
+      const options = [...eligible];
+      const hasDiscovered = discovered.length > 0;
+      const currentAvailable = !hasDiscovered || eligible.some((m) => m.id === currentVal);
+      if (currentVal && !options.some((o) => o.id === currentVal)) {
+        options.unshift({
+          id: currentVal,
+          displayName: currentAvailable ? currentVal : currentVal + ' [unavailable]',
+        });
+      }
+      if (options.length === 0) {
+        options.push({ id: 'gpt-6.2-sol', displayName: 'gpt-6.2-sol' });
+      }
+      selectEl.innerHTML = options
+        .map((m) => {
+          const label = m.displayName && m.displayName !== m.id
+            ? m.displayName + ' (' + m.id + ')'
+            : m.id;
+          return '<option value="' + escapeHtml(m.id) + '">' + escapeHtml(label) + '</option>';
+        })
+        .join('');
+      if (currentVal) selectEl.value = currentVal;
+    }
+
+    function normalizeThrottleModeSetting(raw) {
+      return typeof raw === 'string' && raw.trim().toLowerCase() === 'lower_effort'
+        ? 'lower_effort'
+        : 'alternate_model';
+    }
+
+    function normalizeEffortSetting(raw, fallback) {
+      const def = fallback || 'medium';
+      if (typeof raw !== 'string' || !raw.trim()) return def;
       const lower = raw.trim().toLowerCase();
       if (lower === 'low') return 'low';
       if (lower === 'medium') return 'medium';
       if (lower === 'high' || lower === 'xhigh' || lower === 'extra high' || lower === 'extra-high' || lower === 'extra_high' || lower === 'max') return 'high';
-      return 'medium';
+      return def;
     }
 
     function formatPreviewEffort(preview) {
@@ -2916,8 +3017,62 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         models?.heliumModels?.length ? models.heliumModels : [{ id: cfg.heliumModel, displayName: cfg.heliumModel }],
         cfg.heliumModel
       );
-      const normalizedAstraEffort = normalizeEffortSetting(cfg.astraEffort);
+      const normalizedAstraEffort = normalizeEffortSetting(cfg.astraEffort, 'medium');
       document.getElementById('selAstraEffort').value = normalizedAstraEffort;
+
+      const throttleMode = normalizeThrottleModeSetting(cfg.astraThrottleMode);
+      const throttleModel = (typeof cfg.astraThrottleModel === 'string' && cfg.astraThrottleModel.trim())
+        ? cfg.astraThrottleModel.trim()
+        : 'gpt-6.2-sol';
+      const throttleEffort = normalizeEffortSetting(cfg.astraThrottleEffort, 'high');
+      const selThrottleMode = document.getElementById('selAstraThrottleMode');
+      const selThrottleModel = document.getElementById('selAstraThrottleModel');
+      const selThrottleEffort = document.getElementById('selAstraThrottleEffort');
+      if (selThrottleMode) {
+        selThrottleMode.value = throttleMode;
+        selThrottleMode.disabled = false;
+      }
+      if (selThrottleModel) {
+        populateThrottleModelSelect(selThrottleModel, models?.codexModels, throttleModel);
+        selThrottleModel.disabled = throttleMode === 'lower_effort';
+      }
+      if (selThrottleEffort) {
+        selThrottleEffort.value = throttleEffort;
+        selThrottleEffort.disabled = throttleMode === 'lower_effort';
+      }
+      const throttleHelp = document.getElementById('astraThrottleHelp');
+      const r5 = cfg.thresholds?.codexSharedReserve5hPct ?? 25;
+      const rw = cfg.thresholds?.codexSharedReserveWeeklyPct ?? 20;
+      if (throttleHelp) {
+        throttleHelp.textContent =
+          'Astra, the throttle planner, and Sol reviewer share the same Codex quota pool. ' +
+          'Activates at or below ' + r5 + '% (5h) or ' + rw + '% (weekly) while Codex is usable; ' +
+          'restores primary Astra once both windows recover. Unknown quota does not trigger switching; ' +
+          'confirmed exhaustion uses existing quota recovery. Independent of reviewer settings.';
+      }
+      const throttleStatus = document.getElementById('astraThrottleStatus');
+      if (throttleStatus) {
+        const astraPreview = orchestrator.previewAstraPlan;
+        const codexExhausted = Boolean(orchestrator.codexPoolExhausted);
+        if (codexExhausted) {
+          throttleStatus.textContent = 'Codex pool is currently exhausted/blocked — existing quota recovery applies on the next planning turn (alternate Codex planner shares the same pool).';
+        } else if (astraPreview && astraPreview.reserveActive) {
+          throttleStatus.textContent = 'Reserve active: ' + (astraPreview.reason || (astraPreview.modelId + ' (' + astraPreview.effort + ')'));
+        } else if (astraPreview && astraPreview.reason) {
+          throttleStatus.textContent = 'Next planning turn: ' + astraPreview.modelId + ' (' + astraPreview.effort + '). ' + astraPreview.reason;
+        } else if (q && q.codex && q.codex.health === 'unknown') {
+          throttleStatus.textContent = 'Codex quota unknown — keeping primary ' + cfg.astraModel + ' (' + normalizedAstraEffort + ') until usage is known.';
+        } else if (throttleMode === 'lower_effort') {
+          throttleStatus.textContent = 'Standby: will lower ' + cfg.astraModel + ' effort to low at or below ' + r5 + '% (5h) or ' + rw + '% (weekly).';
+        } else {
+          const discoveredCodex = Array.isArray(models?.codexModels) ? models.codexModels.filter((m) => !m.provider || m.provider === 'codex') : [];
+          const unavailable = (discoveredCodex.length > 0 && !discoveredCodex.some((m) => m.id === throttleModel)) || isAboveHighVariantClient(throttleModel);
+          throttleStatus.textContent = unavailable
+            ? 'Warning: configured throttle planner "' + throttleModel + '" is unavailable or exceeds the high ceiling; reserve turns will safely fall back to ' + cfg.astraModel + ' (low).'
+            : 'Standby: will switch to ' + throttleModel + ' (' + throttleEffort + ') at or below ' + r5 + '% (5h) or ' + rw + '% (weekly).';
+        }
+      }
+
       document.getElementById('chkSkipPerms').checked = Boolean(cfg.heliumSkipPermissions);
 
       const isWaitingQuota = orchestrator.phase === 'waiting_for_quota' && Boolean(orchestrator.quotaWait);

@@ -135,6 +135,30 @@
           "default": "medium",
           "description": "Reasoning effort for Astra planning turns (low, medium, or high; high is the hard ceiling)."
         },
+        "agentbridge.astraThrottleMode": {
+          "type": "string",
+          "enum": [
+            "alternate_model",
+            "lower_effort"
+          ],
+          "default": "alternate_model",
+          "description": "How Astra responds when shared Codex quota reaches either agentbridge.codexSharedReserve5hPct or agentbridge.codexSharedReserveWeeklyPct while Codex is still usable. 'alternate_model' (default) switches Astra's planner to agentbridge.astraThrottleModel at agentbridge.astraThrottleEffort. 'lower_effort' retains the previous behavior of lowering the primary Astra model's effort to low. Independent of reviewer settings. Astra, the throttle planner, and Sol reviewer share the same Codex quota pool; confirmed exhaustion uses existing quota recovery."
+        },
+        "agentbridge.astraThrottleModel": {
+          "type": "string",
+          "default": "gpt-6.2-sol",
+          "description": "Codex model ID used for Astra conversation and planning when shared Codex reserve throttle activates in 'alternate_model' mode (default: gpt-6.2-sol). Shares the Codex quota pool with primary Astra and Sol reviewer. If unavailable in discovered Codex models or above the high effort ceiling, falls back safely to the primary Astra model at low effort. Independent of agentbridge.solModel and reviewer settings."
+        },
+        "agentbridge.astraThrottleEffort": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "high",
+          "description": "Reasoning effort for the throttle planner model when shared Codex reserve throttle activates in 'alternate_model' mode (low, medium, or high; default: high; high is the hard ceiling). Independent of reviewer effort settings."
+        },
         "agentbridge.heliumModel": {
           "type": "string",
           "default": "gemini-helium-high",

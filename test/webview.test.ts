@@ -870,6 +870,174 @@ test('Webview Reviewer Thinking Effort dropdown syncs, normalizes, disables when
   assert.equal(selRevEffort.value, 'high');
 });
 
+test('Webview Astra throttle planner controls sync, stay independent of review pass, handle unavailable models and lower_effort mode, and display shared-quota help', () => {
+  const { html, byId, timeline, postedMessages, sendState } = createWebviewHarness();
+
+  const modeMatch = html.match(/<select id="selAstraThrottleMode">([\s\S]*?)<\/select>/);
+  assert.ok(modeMatch, 'selAstraThrottleMode dropdown must exist');
+  const modeOptions = [...modeMatch[1].matchAll(/<option value="([^"]+)">/g)].map((m) => m[1]);
+  assert.deepEqual(modeOptions, ['alternate_model', 'lower_effort']);
+
+  const effMatch = html.match(/<select id="selAstraThrottleEffort">([\s\S]*?)<\/select>/);
+  assert.ok(effMatch, 'selAstraThrottleEffort dropdown must exist');
+  const effOptions = [...effMatch[1].matchAll(/<option value="([^"]+)">/g)].map((m) => m[1]);
+  assert.deepEqual(effOptions, ['low', 'medium', 'high']);
+
+  const selMode = byId.get('selAstraThrottleMode')!;
+  const selModel = byId.get('selAstraThrottleModel')!;
+  const selEffort = byId.get('selAstraThrottleEffort')!;
+  const helpEl = byId.get('astraThrottleHelp')!;
+  const statusEl = byId.get('astraThrottleStatus')!;
+
+  // 1. Review disabled -> throttle controls MUST stay enabled and independent of reviewer settings
+  sendState(
+    {
+      config: {
+        astraModel: 'gpt-6.3-astra',
+        astraEffort: 'medium',
+        astraThrottleMode: 'alternate_model',
+        astraThrottleModel: 'gpt-6.2-sol',
+        astraThrottleEffort: 'high',
+        heliumModel: 'gemini-helium-high',
+        reviewPassEnabled: false,
+        reviewerEffort: 'low',
+        reviewerStrategy: 'sol',
+        reviewerPriorityOrder: ['sol', 'sonnet', 'neon'],
+        solModel: 'gpt-6.2-sol',
+        heliumSkipPermissions: true,
+        thresholds: { codexSharedReserve5hPct: 30, codexSharedReserveWeeklyPct: 22 },
+      },
+      quotaSnapshot: {
+        fetchedAtIso: '2026-12-20T20:00:00.000Z',
+        codex: { health: 'tight', fiveHour: { remainingPct: 20 }, weekly: { remainingPct: 60 } },
+        claude: { health: 'healthy', fiveHour: { remainingPct: 80 }, weekly: { remainingPct: 80 } },
+        gemini: { health: 'healthy', fiveHour: { remainingPct: 75 }, weekly: { remainingPct: 85 } },
+      },
+      previewAstraPlan: {
+        modelId: 'gpt-6.2-sol',
+        effort: 'high',
+        reserveActive: true,
+        reason: 'Shared Codex reserve reached — switched Astra planner to gpt-6.2-sol (high).',
+      },
+      timeline: [
+        {
+          id: 'plan-throttle-1',
+          timestamp: '2026-12-20T20:06:00.000Z',
+          role: 'astra',
+          kind: 'plan_handoff',
+          model: 'gpt-6.2-sol',
+          planningEffort: 'high',
+          routingReason: 'Shared Codex reserve reached — switched to gpt-6.2-sol (high).',
+          reviewSkipped: true,
+          reviewSkipSource: 'setting',
+          markdown: 'Throttled plan.',
+        },
+      ],
+    },
+    {
+      models: {
+        codexModels: [
+          { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+          { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+          { id: 'gpt-6.2-sol-xhigh', displayName: 'GPT-6.2 Sol (xhigh)', provider: 'codex', efforts: ['xhigh'] },
+        ],
+        heliumModels: [],
+      },
+    }
+  );
+
+  assert.equal(selMode.disabled, false);
+  assert.equal(selModel.disabled, false);
+  assert.equal(selEffort.disabled, false);
+  assert.equal(selMode.value, 'alternate_model');
+  assert.equal(selModel.value, 'gpt-6.2-sol');
+  assert.equal(selEffort.value, 'high');
+  assert.ok(!selModel.innerHTML.includes('gpt-6.2-sol-xhigh'), 'above-high variant excluded from options');
+  assert.ok(helpEl.textContent.includes('share the same Codex quota pool'));
+  assert.ok(helpEl.textContent.includes('30% (5h)') && helpEl.textContent.includes('22% (weekly)'));
+  assert.ok(statusEl.textContent.includes('Reserve active:'));
+  assert.ok(timeline.children[0].innerHTML.includes('gpt-6.2-sol [high]'));
+  assert.ok(timeline.children[0].innerHTML.includes('Usage routing reason'));
+
+  // Emits updateSetting for mode, model, effort
+  postedMessages.length = 0;
+  selModel.value = 'gpt-6.3-astra';
+  selModel.dispatchEvent({ type: 'change' });
+  selEffort.value = 'medium';
+  selEffort.dispatchEvent({ type: 'change' });
+  selMode.value = 'lower_effort';
+  selMode.dispatchEvent({ type: 'change' });
+  assert.deepEqual(JSON.parse(JSON.stringify(postedMessages)), [
+    { type: 'updateSetting', key: 'astraThrottleModel', value: 'gpt-6.3-astra' },
+    { type: 'updateSetting', key: 'astraThrottleEffort', value: 'medium' },
+    { type: 'updateSetting', key: 'astraThrottleMode', value: 'lower_effort' },
+  ]);
+
+  // 2. lower_effort mode disables model/effort dropdowns while preserving saved selection
+  sendState(
+    {
+      config: {
+        astraModel: 'gpt-6.3-astra',
+        astraEffort: 'medium',
+        astraThrottleMode: 'lower_effort',
+        astraThrottleModel: 'gpt-6.2-sol',
+        astraThrottleEffort: 'high',
+        heliumModel: 'gemini-helium-high',
+        reviewPassEnabled: true,
+        reviewerEffort: 'medium',
+        reviewerStrategy: 'auto',
+        reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+        solModel: 'gpt-6.2-sol',
+        heliumSkipPermissions: true,
+        thresholds: { codexSharedReserve5hPct: 25, codexSharedReserveWeeklyPct: 20 },
+      },
+    },
+    {
+      models: {
+        codexModels: [{ id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex' }],
+        heliumModels: [],
+      },
+    }
+  );
+  assert.equal(selMode.value, 'lower_effort');
+  assert.equal(selModel.disabled, true);
+  assert.equal(selEffort.disabled, true);
+  assert.equal(selModel.value, 'gpt-6.2-sol', 'saved throttle model preserved');
+  assert.equal(selEffort.value, 'high', 'saved throttle effort preserved');
+  assert.ok(selModel.innerHTML.includes('[unavailable]'), 'missing model marked clearly as unavailable');
+  assert.ok(statusEl.textContent.includes('lower gpt-6.3-astra effort to low'));
+
+  // 3. Unavailable model in alternate_model mode warns clearly about safe primary Low fallback
+  sendState(
+    {
+      config: {
+        astraModel: 'gpt-6.3-astra',
+        astraEffort: 'medium',
+        astraThrottleMode: 'alternate_model',
+        astraThrottleModel: 'gpt-missing-model',
+        astraThrottleEffort: 'xhigh',
+        heliumModel: 'gemini-helium-high',
+        reviewPassEnabled: true,
+        reviewerEffort: 'medium',
+        reviewerStrategy: 'auto',
+        reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+        solModel: 'gpt-6.2-sol',
+        heliumSkipPermissions: true,
+        thresholds: { codexSharedReserve5hPct: 25, codexSharedReserveWeeklyPct: 20 },
+      },
+    },
+    {
+      models: {
+        codexModels: [{ id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex' }],
+        heliumModels: [],
+      },
+    }
+  );
+  assert.equal(selEffort.value, 'high', 'above-high clamped to high');
+  assert.ok(selModel.innerHTML.includes('gpt-missing-model [unavailable]'));
+  assert.ok(statusEl.textContent.includes('safely fall back to gpt-6.3-astra (low)'));
+});
+
 function loadSidebarProviderClass(vscodeStub: any): any {
   const srcPath = path.resolve(process.cwd(), 'src/webview/sidebarProvider.ts');
   const source = fs.readFileSync(srcPath, 'utf8');
@@ -890,6 +1058,9 @@ function loadSidebarProviderClass(vscodeStub: any): any {
     if (id === '../orchestrator/schemas.js') {
       return {
         clampAstraEffort: (v: any) => v,
+        DEFAULT_ASTRA_THROTTLE_MODEL: 'gpt-6.2-sol',
+        normalizeAstraThrottleEffort: (v: any) => v,
+        normalizeAstraThrottleMode: (v: any) => v,
         normalizeReviewerEffort: (v: any) => v,
       };
     }

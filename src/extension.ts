@@ -4,7 +4,13 @@ import * as vscode from 'vscode';
 import { AntigravityHeliumDriver } from './drivers/antigravityHelium.js';
 import { resolveAgyBinary, resolveCodexBinary } from './drivers/binaryResolver.js';
 import { CodexAppServerClient } from './drivers/codexAppServer.js';
-import { clampAstraEffort, normalizeReviewerEffort } from './orchestrator/schemas.js';
+import {
+  clampAstraEffort,
+  DEFAULT_ASTRA_THROTTLE_MODEL,
+  normalizeAstraThrottleEffort,
+  normalizeAstraThrottleMode,
+  normalizeReviewerEffort,
+} from './orchestrator/schemas.js';
 import { AgentBridgeOrchestrator, BridgeConfig } from './orchestrator/stateMachine.js';
 import { TelemetryStore } from './telemetry/store.js';
 import type {
@@ -50,6 +56,11 @@ function readBridgeConfig(): BridgeConfig {
   return {
     astraModel: cfg.get<string>('astraModel', 'gpt-6.3-astra'),
     astraEffort: clampAstraEffort(cfg.get<ReasoningEffort>('astraEffort', 'medium')),
+    astraThrottleMode: normalizeAstraThrottleMode(cfg.get<unknown>('astraThrottleMode', 'alternate_model')),
+    astraThrottleModel:
+      (cfg.get<string>('astraThrottleModel', DEFAULT_ASTRA_THROTTLE_MODEL) || '').trim() ||
+      DEFAULT_ASTRA_THROTTLE_MODEL,
+    astraThrottleEffort: normalizeAstraThrottleEffort(cfg.get<unknown>('astraThrottleEffort', 'high')),
     heliumModel: cfg.get<string>('heliumModel', 'gemini-helium-high'),
     reviewPassEnabled: cfg.get<boolean>('reviewPassEnabled', true) !== false,
     reviewerEffort: normalizeReviewerEffort(cfg.get<unknown>('reviewerEffort', 'medium')),

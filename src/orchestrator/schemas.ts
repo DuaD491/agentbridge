@@ -1,6 +1,7 @@
 import type {
   AstraDelegation,
   AstraEffort,
+  AstraThrottleMode,
   AstraTurnOutput,
   GitWorkspaceDelta,
   HeliumRunResult,
@@ -8,6 +9,13 @@ import type {
 } from '../types.js';
 
 export const ASTRA_ALLOWED_EFFORTS: readonly AstraEffort[] = ['low', 'medium', 'high'] as const;
+export const ASTRA_THROTTLE_MODES: readonly AstraThrottleMode[] = [
+  'alternate_model',
+  'lower_effort',
+] as const;
+export const DEFAULT_ASTRA_THROTTLE_MODE: AstraThrottleMode = 'alternate_model';
+export const DEFAULT_ASTRA_THROTTLE_MODEL = 'gpt-6.2-sol';
+export const DEFAULT_ASTRA_THROTTLE_EFFORT: AstraEffort = 'high';
 export const REVIEWER_ALLOWED_EFFORTS: readonly ReviewerEffort[] = ['low', 'medium', 'high'] as const;
 
 const ABOVE_HIGH_EFFORT_RE = /^(?:x[\s_-]*high|extra[\s_-]*high|max)$/i;
@@ -31,6 +39,30 @@ export function clampAstraEffort(effort: unknown): AstraEffort {
   if (lower === 'medium') return 'medium';
   if (lower === 'high' || isAboveHighEffort(lower)) return 'high';
   return 'medium';
+}
+
+/**
+ * Normalizes the Astra reserve throttle mode.
+ * Missing or unrecognized values default to "alternate_model".
+ */
+export function normalizeAstraThrottleMode(mode: unknown): AstraThrottleMode {
+  if (typeof mode === 'string' && mode.trim().toLowerCase() === 'lower_effort') {
+    return 'lower_effort';
+  }
+  return DEFAULT_ASTRA_THROTTLE_MODE;
+}
+
+/**
+ * Normalizes the Astra throttle planner effort to "low", "medium", or "high".
+ * Missing, empty, or invalid values default to "high"; above-high tiers clamp to "high".
+ */
+export function normalizeAstraThrottleEffort(effort: unknown): AstraEffort {
+  if (typeof effort !== 'string' || !effort.trim()) return DEFAULT_ASTRA_THROTTLE_EFFORT;
+  const lower = effort.trim().toLowerCase();
+  if (lower === 'low') return 'low';
+  if (lower === 'medium') return 'medium';
+  if (lower === 'high' || isAboveHighEffort(lower)) return 'high';
+  return DEFAULT_ASTRA_THROTTLE_EFFORT;
 }
 
 /**

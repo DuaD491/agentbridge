@@ -9,7 +9,13 @@ import {
   ParsedCodeBlock,
   ShellFamily,
 } from '../markdown/markdownRenderer.js';
-import { clampAstraEffort, normalizeReviewerEffort } from '../orchestrator/schemas.js';
+import {
+  clampAstraEffort,
+  DEFAULT_ASTRA_THROTTLE_MODEL,
+  normalizeAstraThrottleEffort,
+  normalizeAstraThrottleMode,
+  normalizeReviewerEffort,
+} from '../orchestrator/schemas.js';
 import type { AgentBridgeOrchestrator } from '../orchestrator/stateMachine.js';
 import type { TelemetryStore } from '../telemetry/store.js';
 import type { DiscoveredModel, InterventionTarget } from '../types.js';
@@ -1286,6 +1292,9 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
         const allowed = new Set([
           'astraModel',
           'astraEffort',
+          'astraThrottleMode',
+          'astraThrottleModel',
+          'astraThrottleEffort',
           'heliumModel',
           'reviewPassEnabled',
           'reviewerEffort',
@@ -1303,8 +1312,16 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
         const value =
           key === 'astraEffort'
             ? clampAstraEffort(msg.value)
-            : key === 'reviewerEffort'
-              ? normalizeReviewerEffort(msg.value)
+            : key === 'astraThrottleMode'
+              ? normalizeAstraThrottleMode(msg.value)
+              : key === 'astraThrottleModel'
+                ? (typeof msg.value === 'string' && msg.value.trim()
+                    ? msg.value.trim()
+                    : DEFAULT_ASTRA_THROTTLE_MODEL)
+                : key === 'astraThrottleEffort'
+                  ? normalizeAstraThrottleEffort(msg.value)
+                  : key === 'reviewerEffort'
+                    ? normalizeReviewerEffort(msg.value)
               : key === 'reviewPassEnabled'
                 ? Boolean(msg.value)
                 : key === 'reviewerPriorityOrder'

@@ -2,6 +2,8 @@ import { EventEmitter } from 'node:events';
 import type { RawAntigravityUsageGroup } from '../drivers/antigravityHelium.js';
 import type {
   AstraEffort,
+  AstraPlanTargetDecision,
+  AstraThrottleMode,
   BlockedPoolState,
   DiscoveredModel,
   LiveQuotaSnapshot,
@@ -19,8 +21,13 @@ import type {
 } from '../types.js';
 import {
   clampAstraEffort,
+  DEFAULT_ASTRA_THROTTLE_EFFORT,
+  DEFAULT_ASTRA_THROTTLE_MODE,
+  DEFAULT_ASTRA_THROTTLE_MODEL,
   isAboveHighEffort,
   isAboveHighModelVariant,
+  normalizeAstraThrottleEffort,
+  normalizeAstraThrottleMode,
   normalizeReviewerEffort,
 } from '../orchestrator/schemas.js';
 import { inferQuotaPoolForModel } from './quotaError.js';
@@ -1423,6 +1430,7 @@ export class ActiveUsageManager extends EventEmitter {
 
   /**
    * Adjusts Astra's planning effort down when shared Codex quota drops below the shared reserve floor.
+   * Retained for backward compatibility with existing callers; prefer resolveAstraPlanTarget().
    */
   public resolveAstraEffort(
     requestedAstraEffort: ReasoningEffort,
@@ -1434,7 +1442,7 @@ export class ActiveUsageManager extends EventEmitter {
       ? `Capped Astra effort from ${requestedAstraEffort} to high (maximum allowed).`
       : null;
 
-    if (!snapshot) {
+    if (!snapshot || snapshot.codex.health === 'unknown') {
       return { effort: cappedEffort, throttledReason: capNote };
     }
     const reserve5h =
@@ -1455,5 +1463,301 @@ export class ActiveUsageManager extends EventEmitter {
       }
     }
     return { effort: cappedEffort, throttledReason: capNote };
+  }
+
+  /**
+   * Evaluates whether the shared Codex quota has reached either reserve threshold.
+   * Unknown quota snapshots never trigger the reserve switch.
+   */
+  public isCodexReserveActive(
+    snapshot: LiveQuotaSnapshot | null,
+    thresholds?: Partial<UsagePolicyThresholds>
+  ): {
+    active: boolean;
+    hasKnownQuota: boolean;
+    fiveHourPct: number | null;
+    weeklyPct: number | null;
+    reserve5hPct: number;
+    reserveWeeklyPct: number;
+  } {
+    const reserve5hPct =
+      thresholds?.codexSharedReserve5hPct ?? DEFAULT_USAGE_THRESHOLDS.codexSharedReserve5hPct;
+    const reserveWeeklyPct =
+      thresholds?.codexSharedReserveWeeklyPct ??
+      DEFAULT_USAGE_THRESHOLDS.codexSharedReserveWeeklyPct;
+
+    if (!snapshot || snapshot.codex.health === 'unknown') {
+      return {
+        active: false,
+        hasKnownQuota: false,
+        fiveHourPct: null,
+        weeklyPct: null,
+        reserve5hPct,
+        reserveWeeklyPct,
+      };
+    }
+
+    const fiveHourPct = snapshot.codex.fiveHour.remainingPct;
+    const weeklyPct = snapshot.codex.weekly.remainingPct;
+    return {
+      active: fiveHourPct <= reserve5hPct || weeklyPct <= reserveWeeklyPct,
+      hasKnownQuota: true,
+      fiveHourPct,
+      weeklyPct,
+      reserve5hPct,
+      reserveWeeklyPct,
+    };
+  }
+
+  /**
+   * Resolves Astra's Codex planner model and effort together before dispatch so an alternate
+   * throttle planner (default: gpt-6.2-sol at high) is never lowered by the legacy effort throttle.
+   * Unknown quota never triggers the switch; confirmed exhaustion/blocked pools are handled by
+   * the caller's existing quota-recovery flow.
+   */
+  public resolveAstraPlanTarget(params: {
+    primaryModel: string;
+    primaryEffort: ReasoningEffort;
+    throttleMode?: AstraThrottleMode;
+    throttleModel?: string;
+    throttleEffort?: ReasoningEffort;
+    snapshot: LiveQuotaSnapshot | null;
+    thresholds?: Partial<UsagePolicyThresholds>;
+    discoveredCodexModels?: DiscoveredModel[];
+  }): AstraPlanTargetDecision {
+    const requestedModelId = params.primaryModel;
+    const cappedPrimaryEffort = clampAstraEffort(params.primaryEffort);
+    const throttleMode = normalizeAstraThrottleMode(params.throttleMode ?? DEFAULT_ASTRA_THROTTLE_MODE);
+    const throttleModelId =
+      typeof params.throttleModel === 'string' && params.throttleModel.trim()
+        ? params.throttleModel.trim()
+        : DEFAULT_ASTRA_THROTTLE_MODEL;
+    const rawThrottleEffort = params.throttleEffort ?? DEFAULT_ASTRA_THROTTLE_EFFORT;
+    const cappedThrottleEffort = normalizeAstraThrottleEffort(rawThrottleEffort);
+
+    const primaryCapNote = isAboveHighEffort(params.primaryEffort)
+      ? `Capped Astra effort from ${params.primaryEffort} to high (maximum allowed).`
+      : null;
+    const throttleCapNote = isAboveHighEffort(rawThrottleEffort)
+      ? `Capped throttle planner effort from ${rawThrottleEffort} to high (maximum allowed).`
+      : null;
+
+    const codexCatalog = (params.discoveredCodexModels || []).filter(
+      (m) => m.provider === 'codex'
+    );
+    const getAllowedCodexEfforts = (efforts: string[] | undefined): AstraEffort[] => {
+      if (!Array.isArray(efforts) || efforts.length === 0) return [];
+      const seen = new Set<AstraEffort>();
+      for (const e of efforts) {
+        if (typeof e !== 'string') continue;
+        const lower = e.trim().toLowerCase();
+        if (lower === 'low' || lower === 'medium' || lower === 'high') {
+          seen.add(lower);
+        }
+      }
+      return [...seen];
+    };
+    const pickPrimaryFallbackEffort = (): { effort: AstraEffort; note: string | null } => {
+      const primaryEntry = codexCatalog.find((m) => m.id === requestedModelId);
+      if (!primaryEntry || !Array.isArray(primaryEntry.efforts) || primaryEntry.efforts.length === 0) {
+        return { effort: 'low', note: null };
+      }
+      const allowed = getAllowedCodexEfforts(primaryEntry.efforts);
+      if (allowed.length === 0 || allowed.includes('low')) {
+        return { effort: 'low', note: null };
+      }
+      const lowest = (['medium', 'high'] as const).find((e) => allowed.includes(e)) ?? 'low';
+      return {
+        effort: lowest,
+        note: `${requestedModelId} does not list low effort; using ${lowest}.`,
+      };
+    };
+
+    const reserve = this.isCodexReserveActive(params.snapshot, params.thresholds);
+
+    if (!reserve.active) {
+      const primaryEntry = codexCatalog.find((m) => m.id === requestedModelId);
+      return {
+        modelId: requestedModelId,
+        displayLabel: primaryEntry?.displayName || requestedModelId,
+        effort: cappedPrimaryEffort,
+        requestedModelId,
+        requestedEffort: cappedPrimaryEffort,
+        throttleMode,
+        throttleModelId,
+        throttleEffort: cappedThrottleEffort,
+        reserveActive: false,
+        usedAlternateModel: false,
+        usedLowerEffort: false,
+        fallbackToPrimaryLow: false,
+        fallbackReason: null,
+        reason: primaryCapNote,
+      };
+    }
+
+    const reservePrefix =
+      `Shared Codex reserve reached (5h: ${reserve.fiveHourPct}% <= ${reserve.reserve5hPct}%, ` +
+      `wk: ${reserve.weeklyPct}% <= ${reserve.reserveWeeklyPct}%)`;
+
+    // Option to retain the legacy lower-primary-effort behavior
+    if (throttleMode === 'lower_effort') {
+      const primaryLow = pickPrimaryFallbackEffort();
+      const targetEffort = cappedPrimaryEffort === 'low' ? 'low' : primaryLow.effort;
+      const lowered = cappedPrimaryEffort !== 'low' && targetEffort === 'low';
+      const primaryEntry = codexCatalog.find((m) => m.id === requestedModelId);
+      const extraNotes = [primaryLow.note, primaryCapNote].filter(Boolean).join(' ');
+      const reason =
+        (lowered
+          ? `${reservePrefix} — lower-effort mode reduced Astra (${requestedModelId}) effort from ${cappedPrimaryEffort} to low.`
+          : targetEffort !== cappedPrimaryEffort
+            ? `${reservePrefix} — lower-effort mode adjusted Astra (${requestedModelId}) effort from ${cappedPrimaryEffort} to ${targetEffort}.`
+            : `${reservePrefix} — lower-effort mode kept Astra (${requestedModelId}) at ${targetEffort} effort.`) +
+        (extraNotes ? ` ${extraNotes}` : '');
+      return {
+        modelId: requestedModelId,
+        displayLabel: primaryEntry?.displayName || requestedModelId,
+        effort: targetEffort,
+        requestedModelId,
+        requestedEffort: cappedPrimaryEffort,
+        throttleMode,
+        throttleModelId,
+        throttleEffort: cappedThrottleEffort,
+        reserveActive: true,
+        usedAlternateModel: false,
+        usedLowerEffort: lowered,
+        fallbackToPrimaryLow: false,
+        fallbackReason: null,
+        reason,
+      };
+    }
+
+    const buildPrimaryLowFallback = (fallbackReason: string): AstraPlanTargetDecision => {
+      const primaryEntry = codexCatalog.find((m) => m.id === requestedModelId);
+      const primaryLow = pickPrimaryFallbackEffort();
+      const extraNotes = [primaryLow.note, primaryCapNote].filter(Boolean).join(' ');
+      return {
+        modelId: requestedModelId,
+        displayLabel: primaryEntry?.displayName || requestedModelId,
+        effort: primaryLow.effort,
+        requestedModelId,
+        requestedEffort: cappedPrimaryEffort,
+        throttleMode,
+        throttleModelId,
+        throttleEffort: cappedThrottleEffort,
+        reserveActive: true,
+        usedAlternateModel: false,
+        usedLowerEffort: cappedPrimaryEffort !== primaryLow.effort,
+        fallbackToPrimaryLow: true,
+        fallbackReason,
+        reason:
+          `${reservePrefix} — ${fallbackReason} Safely falling back to primary ${requestedModelId} at ${primaryLow.effort} effort.` +
+          (extraNotes ? ` ${extraNotes}` : ''),
+      };
+    };
+
+    if (isAboveHighModelVariant(throttleModelId)) {
+      return buildPrimaryLowFallback(
+        `configured throttle planner "${throttleModelId}" exceeds the high effort ceiling.`
+      );
+    }
+
+    // Validate against discovered Codex models whenever the catalog is populated
+    if (codexCatalog.length > 0) {
+      const entry = codexCatalog.find((m) => m.id === throttleModelId);
+      if (!entry) {
+        return buildPrimaryLowFallback(
+          `configured throttle planner "${throttleModelId}" is unavailable in discovered Codex models.`
+        );
+      }
+      if (isAboveHighModelVariant(entry)) {
+        return buildPrimaryLowFallback(
+          `configured throttle planner "${entry.id}" exceeds the high effort ceiling.`
+        );
+      }
+
+      let effectiveEffort: AstraEffort = cappedThrottleEffort;
+      let effortNote: string | null = null;
+      if (Array.isArray(entry.efforts) && entry.efforts.length > 0) {
+        const allowed = getAllowedCodexEfforts(entry.efforts);
+        if (allowed.length === 0) {
+          return buildPrimaryLowFallback(
+            `configured throttle planner "${entry.id}" supports no allowed effort within low/medium/high.`
+          );
+        }
+        if (!allowed.includes(cappedThrottleEffort)) {
+          const lowerPref: Record<AstraEffort, AstraEffort[]> = {
+            low: [],
+            medium: ['low'],
+            high: ['medium', 'low'],
+          };
+          const higherPref: Record<AstraEffort, AstraEffort[]> = {
+            low: ['medium', 'high'],
+            medium: ['high'],
+            high: [],
+          };
+          const lowerMatch = lowerPref[cappedThrottleEffort].find((e) => allowed.includes(e));
+          if (lowerMatch) {
+            effectiveEffort = lowerMatch;
+            effortNote = `${entry.id} lacks ${cappedThrottleEffort} effort; used lower tier ${lowerMatch}.`;
+          } else {
+            const higherMatch = higherPref[cappedThrottleEffort].find((e) => allowed.includes(e));
+            if (!higherMatch) {
+              return buildPrimaryLowFallback(
+                `configured throttle planner "${entry.id}" has no compatible effort tier.`
+              );
+            }
+            effectiveEffort = higherMatch;
+            effortNote = `${entry.id} only supports ${higherMatch} effort within the high ceiling (requested ${cappedThrottleEffort}).`;
+          }
+        }
+      }
+
+      const notes = [effortNote, throttleCapNote, primaryCapNote].filter(Boolean).join(' ');
+      const switched = entry.id !== requestedModelId;
+      return {
+        modelId: entry.id,
+        displayLabel: entry.displayName || entry.id,
+        effort: effectiveEffort,
+        requestedModelId,
+        requestedEffort: cappedPrimaryEffort,
+        throttleMode,
+        throttleModelId: entry.id,
+        throttleEffort: cappedThrottleEffort,
+        reserveActive: true,
+        usedAlternateModel: switched,
+        usedLowerEffort: false,
+        fallbackToPrimaryLow: false,
+        fallbackReason: null,
+        reason:
+          (switched
+            ? `${reservePrefix} — switched Astra planner from ${requestedModelId} (${cappedPrimaryEffort}) to ${entry.id} (${effectiveEffort}).`
+            : `${reservePrefix} — kept Astra planner on ${entry.id} at ${effectiveEffort} effort.`) +
+          (notes ? ` ${notes}` : ''),
+      };
+    }
+
+    // Catalog not yet populated: allow configured non-above-high Codex model ID (same as Sol reviewer)
+    const notes = [throttleCapNote, primaryCapNote].filter(Boolean).join(' ');
+    const switched = throttleModelId !== requestedModelId;
+    return {
+      modelId: throttleModelId,
+      displayLabel: throttleModelId,
+      effort: cappedThrottleEffort,
+      requestedModelId,
+      requestedEffort: cappedPrimaryEffort,
+      throttleMode,
+      throttleModelId,
+      throttleEffort: cappedThrottleEffort,
+      reserveActive: true,
+      usedAlternateModel: switched,
+      usedLowerEffort: false,
+      fallbackToPrimaryLow: false,
+      fallbackReason: null,
+      reason:
+        (switched
+          ? `${reservePrefix} — switched Astra planner from ${requestedModelId} (${cappedPrimaryEffort}) to ${throttleModelId} (${cappedThrottleEffort}).`
+          : `${reservePrefix} — kept Astra planner on ${throttleModelId} at ${cappedThrottleEffort} effort.`) +
+        (notes ? ` ${notes}` : ''),
+    };
   }
 }

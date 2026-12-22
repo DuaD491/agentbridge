@@ -14,6 +14,8 @@ import type { TelemetryStore } from '../telemetry/store.js';
 import type {
   ActiveTaskContext,
   AstraDelegation,
+  AstraEffort,
+  AstraThrottleMode,
   AstraTurnOutput,
   ChatTimelineEntry,
   DiscoveredModel,
@@ -63,9 +65,12 @@ import {
   buildSolReviewPrompt,
   clampAstraEffort,
   clampAstraTurnOutputEffort,
+  DEFAULT_ASTRA_THROTTLE_MODEL,
   isAboveHighEffort,
   isAboveHighModelVariant,
   isValidAstraTurnOutput,
+  normalizeAstraThrottleEffort,
+  normalizeAstraThrottleMode,
   normalizeReviewerEffort,
   parseHeliumReviewEscalation,
   resolveAstraReviewDecision,
@@ -135,6 +140,9 @@ export interface IHeliumDriver {
 export interface BridgeConfig {
   astraModel: string;
   astraEffort: ReasoningEffort;
+  astraThrottleMode: AstraThrottleMode;
+  astraThrottleModel: string;
+  astraThrottleEffort: AstraEffort;
   heliumModel: string;
   reviewPassEnabled: boolean;
   reviewerEffort: ReviewerEffort;
@@ -292,6 +300,12 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       return {
         ...raw,
         astraEffort: clampAstraEffort(raw.astraEffort),
+        astraThrottleMode: normalizeAstraThrottleMode(raw.astraThrottleMode),
+        astraThrottleModel:
+          typeof raw.astraThrottleModel === 'string' && raw.astraThrottleModel.trim()
+            ? raw.astraThrottleModel.trim()
+            : DEFAULT_ASTRA_THROTTLE_MODEL,
+        astraThrottleEffort: normalizeAstraThrottleEffort(raw.astraThrottleEffort),
         reviewPassEnabled: raw.reviewPassEnabled ?? true,
         reviewerEffort: normalizeReviewerEffort(raw.reviewerEffort),
         reviewerStrategy: raw.reviewerStrategy ?? 'auto',
@@ -350,6 +364,22 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             nowMs: this.now(),
           })
         : null;
+    const codexPoolExhausted =
+      cachedQuota && this.usageManager
+        ? this.usageManager.isPoolConfirmedExhausted('codex', cachedQuota, this.now())
+        : false;
+    const previewAstraPlan = this.usageManager
+      ? this.usageManager.resolveAstraPlanTarget({
+          primaryModel: cfg.astraModel,
+          primaryEffort: cfg.astraEffort,
+          throttleMode: cfg.astraThrottleMode,
+          throttleModel: cfg.astraThrottleModel,
+          throttleEffort: cfg.astraThrottleEffort,
+          snapshot: cachedQuota,
+          thresholds: cfg.thresholds,
+          discoveredCodexModels: discovered.codexModels,
+        })
+      : null;
 
     return {
       sessionId: this.sessionId,
@@ -361,6 +391,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       quotaSnapshot: cachedQuota,
       quotaWait: this.quotaWait,
       blockedPools: this.usageManager ? this.usageManager.getBlockedPools(this.now()) : [],
+      codexPoolExhausted,
+      previewAstraPlan,
       previewRouting,
       lastRoutingDecision: this.lastRoutingDecision,
       memory: this.getMemoryState(),
@@ -683,6 +715,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       model: astraModel,
       cwd: targetWorkspace,
       ephemeral: false,
+      sandbox: 'read-only',
       developerInstructions: astraPrompt,
     });
     if (runCtx && !this.isRunActive(runCtx)) {
@@ -1273,25 +1306,54 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       this.usageManager?.isPoolConfirmedExhausted('codex', snapshot, this.now()) ?? false;
 
     if (!codexExhausted) {
-      const resolvedEffort = this.usageManager
-        ? this.usageManager.resolveAstraEffort(params.requestedEffort, snapshot, cfg.thresholds)
+      const discoveredCodexModels = this.getDiscoveredModels().codexModels;
+      const planDecision = this.usageManager
+        ? this.usageManager.resolveAstraPlanTarget({
+            primaryModel: cfg.astraModel,
+            primaryEffort: params.requestedEffort,
+            throttleMode: cfg.astraThrottleMode,
+            throttleModel: cfg.astraThrottleModel,
+            throttleEffort: cfg.astraThrottleEffort,
+            snapshot,
+            thresholds: cfg.thresholds,
+            discoveredCodexModels,
+          })
         : {
+            modelId: cfg.astraModel,
+            displayLabel: cfg.astraModel,
             effort: cappedRequestedEffort,
-            throttledReason: isAboveHighEffort(params.requestedEffort)
+            requestedModelId: cfg.astraModel,
+            requestedEffort: cappedRequestedEffort,
+            throttleMode: cfg.astraThrottleMode,
+            throttleModelId: cfg.astraThrottleModel,
+            throttleEffort: cfg.astraThrottleEffort,
+            reserveActive: false,
+            usedAlternateModel: false,
+            usedLowerEffort: false,
+            fallbackToPrimaryLow: false,
+            fallbackReason: null,
+            reason: isAboveHighEffort(params.requestedEffort)
               ? `Capped Astra effort from ${params.requestedEffort} to high (maximum allowed).`
               : null,
           };
       attemptedPools.add('codex');
-      attemptedModels.add(cfg.astraModel);
+      attemptedModels.add(planDecision.modelId);
 
       try {
+        const reserveTag = planDecision.usedAlternateModel
+          ? ' • reserve planner'
+          : planDecision.fallbackToPrimaryLow
+            ? ' • fallback to primary low'
+            : planDecision.usedLowerEffort
+              ? ' • reserve low effort'
+              : '';
         this.setPhase(
           'astra_planning',
-          `Astra (${cfg.astraModel} • ${resolvedEffort.effort}) is analyzing your request...`
+          `Astra (${planDecision.modelId} • ${planDecision.effort}${reserveTag}) is analyzing your request...`
         );
         const { threadId, recoveredRecap } = await this.ensureAstraThread(
           params.workspacePath,
-          cfg.astraModel,
+          planDecision.modelId,
           params.runCtx
         );
         if (!this.isRunActive(params.runCtx)) return null;
@@ -1306,12 +1368,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         const turnRes = await this.codex.runTurn<AstraTurnOutput>({
           threadId,
           text,
-          model: cfg.astraModel,
-          effort: resolvedEffort.effort,
+          model: planDecision.modelId,
+          effort: planDecision.effort,
           cwd: params.workspacePath,
           outputSchema: ASTRA_TURN_JSON_SCHEMA as unknown as Record<string, unknown>,
           onProgress: (msg) => {
-            if (this.isRunActive(params.runCtx)) this.setActivity(`Astra: ${msg}`);
+            if (this.isRunActive(params.runCtx)) {
+              this.setActivity(`Astra (${planDecision.modelId} • ${planDecision.effort}): ${msg}`);
+            }
           },
           signal: params.runCtx.signal,
         });
@@ -1322,14 +1386,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         const clampedNote = clampedTurn.clampedFrom
           ? `Capped requested verification effort from ${clampedTurn.clampedFrom} to high (maximum allowed).`
           : null;
-        const combinedReason = [resolvedEffort.throttledReason, clampedNote]
+        const combinedReason = [planDecision.reason, clampedNote]
           .filter(Boolean)
           .join(' ') || null;
 
         return {
           parsed: clampedTurn.output,
-          actualModel: cfg.astraModel,
-          actualEffort: resolvedEffort.effort,
+          actualModel: planDecision.modelId,
+          actualEffort: planDecision.effort,
           usedFallback: false,
           throttledReason: combinedReason,
         };
@@ -1596,7 +1660,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         kind: 'message',
         model: astraAttempt.actualModel,
         effort: astraAttempt.actualEffort,
-        routingReason: astraAttempt.usedFallback ? astraAttempt.throttledReason ?? undefined : undefined,
+        routingReason: astraAttempt.throttledReason ?? undefined,
         markdown: astraOut.chat_response,
       });
       this.setPhase('idle', '');
@@ -1626,7 +1690,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       title: delegation.task_title,
       model: astraAttempt.actualModel,
       effort: reviewDecision.runReview ? cfg.reviewerEffort : undefined,
-      routingReason: astraAttempt.usedFallback ? astraAttempt.throttledReason ?? undefined : undefined,
+      planningEffort: astraAttempt.actualEffort,
+      routingReason: astraAttempt.throttledReason ?? undefined,
       taskId,
       reviewSkipped: !reviewDecision.runReview,
       reviewSkipSource: reviewDecision.skipSource ?? undefined,
@@ -2738,7 +2803,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         kind: 'message',
         model: astraAttempt.actualModel,
         effort: astraAttempt.actualEffort,
-        routingReason: astraAttempt.usedFallback ? astraAttempt.throttledReason ?? undefined : undefined,
+        routingReason: astraAttempt.throttledReason ?? undefined,
         taskId: task.taskId,
         markdown: parsed.chat_response,
       });
@@ -2763,7 +2828,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       title: `Revised Plan: ${parsed.delegation.task_title}`,
       model: astraAttempt.actualModel,
       effort: revisedReviewDecision.runReview ? cfg.reviewerEffort : undefined,
-      routingReason: astraAttempt.usedFallback ? astraAttempt.throttledReason ?? undefined : undefined,
+      planningEffort: astraAttempt.actualEffort,
+      routingReason: astraAttempt.throttledReason ?? undefined,
       taskId: task.taskId,
       reviewSkipped: !revisedReviewDecision.runReview,
       reviewSkipSource: revisedReviewDecision.skipSource ?? undefined,
@@ -2771,7 +2837,10 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       markdown:
         `${parsed.chat_response}\n\n` +
         `**Updated Objective for Helium:** ${parsed.delegation.helium_instructions.objective}` +
-        this.formatReviewDecisionLine(revisedReviewDecision, cfg.reviewerEffort),
+        this.formatReviewDecisionLine(revisedReviewDecision, cfg.reviewerEffort) +
+        (astraAttempt.throttledReason
+          ? `\n_${astraAttempt.throttledReason}_`
+          : ''),
     });
 
     await this.executeHeliumAndReviewCycle(
