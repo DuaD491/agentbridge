@@ -8,3 +8,4 @@ node_modules/**
 tsconfig*.json
 .gitignore
 docs/screenshots/**
+*.vsix

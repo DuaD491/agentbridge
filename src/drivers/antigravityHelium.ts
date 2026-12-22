@@ -77,6 +77,29 @@ function hasStructuredResultError(r: any): boolean {
   return Boolean(r.error);
 }
 
+/**
+ * Final argv safeguard for CLI prompt arguments: escapes any remaining actual
+ * NUL byte (U+0000) to visible `\0` text without altering literal backslash
+ * sequences, other arguments, or caller-owned source strings.
+ */
+export function sanitizePromptForArgv(prompt: string): string {
+  if (!prompt.includes('\0')) return prompt;
+  return prompt.replace(/\0/g, '\\0');
+}
+
+function buildAgyPromptArgs(prompt: string, model: string, extraArgs: string[]): string[] {
+  return ['-p', sanitizePromptForArgv(prompt), '--model', model, ...extraArgs];
+}
+
+function formatSpawnStartError(roleLabel: string, err: unknown): Error {
+  const code =
+    err && typeof err === 'object' && 'code' in err && typeof (err as any).code === 'string'
+      ? ` [${(err as any).code}]`
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return new Error(`Failed to start ${roleLabel}${code}: ${msg}`);
+}
+
 export class AntigravityHeliumDriver {
   private agyBinaryPath: string;
   private lastVerifiedModels: DiscoveredModel[] = [];
@@ -151,15 +174,11 @@ export class AntigravityHeliumDriver {
   }
 
   public async runHelium(opts: RunHeliumOptions): Promise<HeliumRunResult> {
-    const args: string[] = [
-      '-p',
-      opts.prompt,
-      '--model',
-      opts.model,
+    const args: string[] = buildAgyPromptArgs(opts.prompt, opts.model, [
       '--output-format',
       'stream-json',
       '--no-server',
-    ];
+    ]);
 
     if (opts.skipPermissions !== false) {
       args.push('--mode', 'auto', '--dangerously-skip-permissions');
@@ -184,14 +203,19 @@ export class AntigravityHeliumDriver {
         });
       }
 
-      const child = spawn(this.agyBinaryPath, args, {
-        cwd: opts.cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          AGY_CLI_NONINTERACTIVE_HEADLESS: 'true',
-        },
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(this.agyBinaryPath, args, {
+          cwd: opts.cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            AGY_CLI_NONINTERACTIVE_HEADLESS: 'true',
+          },
+        });
+      } catch (err) {
+        return reject(formatSpawnStartError('Antigravity CLI (agy)', err));
+      }
 
       let stdoutBuf = '';
       let stderrBuf = '';
@@ -330,7 +354,7 @@ export class AntigravityHeliumDriver {
         }
       };
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
         let nl: number;
         while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
@@ -340,13 +364,13 @@ export class AntigravityHeliumDriver {
         }
       });
 
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
       });
 
       child.on('error', (err) => {
         if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
-        reject(new Error(`Failed to start Antigravity CLI (agy): ${err.message}`));
+        reject(formatSpawnStartError('Antigravity CLI (agy)', err));
       });
 
       child.on('close', (code) => {
@@ -413,16 +437,12 @@ export class AntigravityHeliumDriver {
   public async runReview<T = string>(
     opts: RunAntigravityReviewOptions<T>
   ): Promise<AntigravityReviewResult<T>> {
-    const args: string[] = [
-      '-p',
-      opts.prompt,
-      '--model',
-      opts.model,
+    const args: string[] = buildAgyPromptArgs(opts.prompt, opts.model, [
       '--disable-slash-commands',
       '--output-format',
       'stream-json',
       '--no-server',
-    ];
+    ]);
 
     if (opts.allowDocEdits) {
       if (opts.skipPermissions !== false) {
@@ -449,14 +469,19 @@ export class AntigravityHeliumDriver {
         return reject(new Error('Review cancelled by user'));
       }
 
-      const child = spawn(this.agyBinaryPath, args, {
-        cwd: opts.cwd,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          AGY_CLI_NONINTERACTIVE_HEADLESS: 'true',
-        },
-      });
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn(this.agyBinaryPath, args, {
+          cwd: opts.cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: {
+            ...process.env,
+            AGY_CLI_NONINTERACTIVE_HEADLESS: 'true',
+          },
+        });
+      } catch (err) {
+        return reject(formatSpawnStartError('Antigravity reviewer (agy)', err));
+      }
 
       let stdoutBuf = '';
       let stderrBuf = '';
@@ -575,7 +600,7 @@ export class AntigravityHeliumDriver {
         }
       };
 
-      child.stdout.on('data', (chunk: Buffer) => {
+      child.stdout?.on('data', (chunk: Buffer) => {
         stdoutBuf += chunk.toString('utf8');
         let nl: number;
         while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
@@ -585,13 +610,13 @@ export class AntigravityHeliumDriver {
         }
       });
 
-      child.stderr.on('data', (chunk: Buffer) => {
+      child.stderr?.on('data', (chunk: Buffer) => {
         stderrBuf += chunk.toString('utf8');
       });
 
       child.on('error', (err) => {
         if (opts.signal) opts.signal.removeEventListener('abort', onAbort);
-        reject(new Error(`Failed to start Antigravity reviewer (agy): ${err.message}`));
+        reject(formatSpawnStartError('Antigravity reviewer (agy)', err));
       });
 
       child.on('close', (code) => {

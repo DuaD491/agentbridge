@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { AntigravityHeliumDriver } from '../src/drivers/antigravityHelium.js';
+import { AntigravityHeliumDriver, sanitizePromptForArgv } from '../src/drivers/antigravityHelium.js';
 import { CodexAppServerClient } from '../src/drivers/codexAppServer.js';
 import { isQuotaExhaustedError } from '../src/usage/quotaError.js';
 
@@ -331,6 +331,133 @@ rl.on('line', (line) => {
     } finally {
       client.dispose();
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('AntigravityHeliumDriver escapes embedded NUL bytes across coding/planning/review/follow-up argv without altering literal backslashes or other args, and surfaces sync spawn errors', async () => {
+  assert.equal(sanitizePromptForArgv('plain text'), 'plain text');
+  assert.equal(sanitizePromptForArgv('literal \\0 stays \\0'), 'literal \\0 stays \\0');
+  assert.equal(sanitizePromptForArgv('path C:\\new\\test'), 'path C:\\new\\test');
+  assert.equal(sanitizePromptForArgv('a\0b\\0c\0d'), 'a\\0b\\0c\\0d');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-agy-nul-'));
+  try {
+    const argvLogPath = path.join(tmpDir, 'argv-log.jsonl');
+    const fakeAgy = writeExecutableScript(
+      tmpDir,
+      'agy-capture-argv.js',
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(argvLogPath)}, JSON.stringify(process.argv.slice(2)) + '\\n', 'utf8');
+console.log(JSON.stringify({
+  event: 'result',
+  result: {
+    conversation_id: 'conv-nul',
+    status: 'SUCCESS',
+    response: 'ok',
+    structured_output: { ok: true }
+  }
+}));
+`
+    );
+
+    const driver = new AntigravityHeliumDriver(fakeAgy);
+    const rawPromptWithNul = 'prefix\0middle literal=\\0 path=C:\\foo\\bar\0suffix';
+    const expectedPromptArg = 'prefix\\0middle literal=\\0 path=C:\\foo\\bar\\0suffix';
+
+    // 1. Coding path (runHelium)
+    const hRes = await driver.runHelium({
+      prompt: rawPromptWithNul,
+      cwd: tmpDir,
+      model: 'gemini-helium-high',
+      resumeConversationId: 'resume-123',
+    });
+    assert.equal(hRes.status, 'SUCCESS');
+
+    // 2. Planning / Review / Follow-up paths (runReview)
+    const planRes = await driver.runReview<{ ok: boolean }>({
+      prompt: rawPromptWithNul,
+      cwd: tmpDir,
+      model: 'gemini-4-neon-medium',
+      allowDocEdits: false,
+      jsonSchema: { type: 'object', description: 'literal \\0 and actual \0 in schema' },
+    });
+    assert.equal(planRes.parsed.ok, true);
+
+    const reviewRes = await driver.runReview<{ ok: boolean }>({
+      prompt: rawPromptWithNul,
+      cwd: tmpDir,
+      model: 'claude-sonnet-5-5-medium',
+      allowDocEdits: true,
+      jsonSchema: { type: 'object' },
+    });
+    assert.equal(reviewRes.parsed.ok, true);
+
+    const followUpRes = await driver.runReview<string>({
+      prompt: rawPromptWithNul,
+      cwd: tmpDir,
+      model: 'claude-sonnet-5-5-medium',
+      allowDocEdits: false,
+      resumeConversationId: 'rev-thread-1',
+    });
+    assert.equal(followUpRes.rawText, 'ok');
+
+    // Caller's source string must not be mutated (strings are immutable; verify rawPromptWithNul still has 2 NULs)
+    assert.equal(rawPromptWithNul.split('\0').length - 1, 2);
+
+    const calls = fs
+      .readFileSync(argvLogPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as string[]);
+    assert.equal(calls.length, 4);
+
+    for (const argv of calls) {
+      assert.equal(argv[0], '-p');
+      assert.equal(argv[1], expectedPromptArg);
+      for (const item of argv) {
+        assert.equal(item.includes('\0'), false, 'No argv element may contain a raw NUL byte');
+      }
+    }
+    // Verify other args are preserved verbatim
+    assert.ok(calls[0].includes('resume-123'));
+    assert.ok(calls[1].includes('--sandbox'));
+    assert.ok(calls[2].includes('--dangerously-skip-permissions'));
+    assert.ok(calls[3].includes('rev-thread-1'));
+
+    // 3. Synchronous spawn error (ERR_INVALID_ARG_VALUE) surfaces usefully for both runHelium and runReview
+    const badBinaryDriver = new AntigravityHeliumDriver('/bin/agy\0bad');
+    await assert.rejects(
+      () =>
+        badBinaryDriver.runHelium({
+          prompt: 'hello',
+          cwd: tmpDir,
+          model: 'gemini-helium-high',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Failed to start Antigravity CLI \(agy\)/);
+        assert.match(err.message, /ERR_INVALID_ARG_VALUE|null bytes/i);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        badBinaryDriver.runReview({
+          prompt: 'hello',
+          cwd: tmpDir,
+          model: 'gemini-4-neon-medium',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /Failed to start Antigravity reviewer \(agy\)/);
+        assert.match(err.message, /ERR_INVALID_ARG_VALUE|null bytes/i);
+        return true;
+      }
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
