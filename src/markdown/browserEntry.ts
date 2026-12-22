@@ -1,4 +1,6 @@
 import {
+  extractCodeBlocks,
+  isLikelyLocalFileLink,
   isSafeHref,
   renderSafeInlineMarkdown,
   renderSafeMarkdown,
@@ -6,6 +8,8 @@ import {
 
 (globalThis as unknown as Record<string, unknown>).AgentBridgeMarkdown = {
   isSafeHref,
+  isLikelyLocalFileLink,
+  extractCodeBlocks,
   renderSafeMarkdown,
   renderSafeInlineMarkdown,
 };

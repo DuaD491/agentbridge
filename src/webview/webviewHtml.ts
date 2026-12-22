@@ -433,6 +433,213 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       font-size: inherit;
     }
 
+    .md-code-wrap {
+      margin: 0.55em 0;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--vscode-textCodeBlock-background, rgba(128,128,128,0.14));
+      overflow: hidden;
+      max-width: 100%;
+    }
+
+    .md-code-wrap pre.md-code-block {
+      margin: 0;
+      border: none;
+      border-radius: 0;
+      background: transparent;
+    }
+
+    .md-code-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(128,128,128,0.09);
+      font-size: 10px;
+      line-height: 1.3;
+      flex-wrap: wrap;
+    }
+
+    .md-code-label-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      flex-wrap: wrap;
+    }
+
+    .md-code-lang {
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .md-code-meta {
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(128,128,128,0.18);
+      color: var(--muted);
+      font-size: 9.5px;
+      font-weight: 600;
+    }
+
+    .md-code-warn {
+      padding: 0 5px;
+      border-radius: 999px;
+      background: rgba(210, 153, 34, 0.22);
+      color: #e3b341;
+      font-size: 9.5px;
+      font-weight: 600;
+    }
+
+    .md-code-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      flex-shrink: 0;
+    }
+
+    .code-action-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-family: inherit;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.35;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+
+    .code-action-btn:hover:not(:disabled) {
+      color: var(--fg);
+      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.18));
+    }
+
+    .code-action-btn:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+      color: var(--fg);
+    }
+
+    .code-action-btn:disabled {
+      opacity: 0.6;
+      cursor: default;
+    }
+
+    .code-action-btn.ok {
+      color: var(--ok);
+      border-color: var(--ok);
+      background: rgba(46, 160, 67, 0.12);
+    }
+
+    .code-action-btn.error {
+      color: var(--high);
+      border-color: var(--high);
+      background: rgba(248, 81, 73, 0.12);
+    }
+
+    .code-action-note {
+      padding: 4px 8px;
+      border-top: 1px solid rgba(248, 81, 73, 0.35);
+      background: rgba(248, 81, 73, 0.08);
+      color: var(--high);
+      font-size: 10.5px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .code-stage-box {
+      padding: 6px 8px;
+      border-top: 1px solid var(--border);
+      background: rgba(210, 153, 34, 0.07);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .code-stage-notice {
+      font-size: 10.5px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
+    .code-stage-textarea {
+      width: 100%;
+      min-height: 60px;
+      max-height: 180px;
+      resize: vertical;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      background: var(--input-bg);
+      color: var(--input-fg);
+      border: 1px solid var(--input-border);
+      border-radius: 4px;
+      padding: 5px 7px;
+    }
+
+    .code-stage-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 5px;
+    }
+
+    .md-file-ref {
+      display: inline;
+      background: none;
+      border: none;
+      padding: 0;
+      margin: 0;
+      border-radius: 2px;
+      color: var(--vscode-textLink-foreground, #3794ff);
+      font-family: inherit;
+      font-size: inherit;
+      line-height: inherit;
+      text-decoration: none;
+      cursor: pointer;
+      word-break: break-word;
+      text-align: left;
+    }
+
+    .md-file-ref:hover,
+    .md-file-ref:focus,
+    .md-file-ref:focus-visible {
+      color: var(--vscode-textLink-activeForeground, #58a6ff);
+      text-decoration: none;
+    }
+
+    .md-file-ref:hover {
+      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    }
+
+    .md-file-ref:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+      border-radius: 2px;
+    }
+
+    .md-file-ref code {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    .md-file-ref-code:hover {
+      background: none;
+    }
+
+    .md-file-ref-code:hover > code {
+      background: var(--vscode-toolbar-hoverBackground, rgba(128,128,128,0.16));
+    }
+
     .md-table-wrap {
       margin: 0.55em 0;
       overflow-x: auto;
@@ -1011,10 +1218,17 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     const COPY_FEEDBACK_RESET_MS = 1800;
     const pendingCopyRequests = new Map();
     const copyResetTimers = new Map();
+    const pendingCodeActionRequests = new Map();
+    const codeActionResetTimers = new Map();
     let copyRequestSeq = 0;
+    let codeActionSeq = 0;
 
     function makeCopyKey(sessionId, itemId) {
       return JSON.stringify([String(sessionId || ''), String(itemId || '')]);
+    }
+
+    function makeCodeActionKey(sessionId, itemId, blockIndex, action) {
+      return JSON.stringify([String(sessionId || ''), String(itemId || ''), Number(blockIndex), String(action || '')]);
     }
 
     function clearCopyTimer(sessionId, itemId) {
@@ -1026,10 +1240,22 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       }
     }
 
+    function clearCodeActionTimer(sessionId, itemId, blockIndex, action) {
+      const key = makeCodeActionKey(sessionId, itemId, blockIndex, action);
+      const timer = codeActionResetTimers.get(key);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        codeActionResetTimers.delete(key);
+      }
+    }
+
     function clearAllCopyTracking() {
       copyResetTimers.forEach((timer) => clearTimeout(timer));
       copyResetTimers.clear();
       pendingCopyRequests.clear();
+      codeActionResetTimers.forEach((timer) => clearTimeout(timer));
+      codeActionResetTimers.clear();
+      pendingCodeActionRequests.clear();
     }
 
     function announceCopyStatus(text) {
@@ -1180,6 +1406,188 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       announceCopyStatus('Copy failed: ' + errText + ' Click Retry to try again.');
     }
 
+    function findLiveCodeActionButton(sessionId, itemId, blockIndex, action) {
+      const tl = document.getElementById('timeline');
+      if (!tl || !tl.querySelectorAll) return null;
+      const buttons = tl.querySelectorAll('.code-action-btn');
+      const idxStr = String(blockIndex);
+      for (let i = 0; i < buttons.length; i++) {
+        const b = buttons[i];
+        if (
+          b.getAttribute('data-session-id') === sessionId &&
+          b.getAttribute('data-entry-id') === itemId &&
+          b.getAttribute('data-block-index') === idxStr &&
+          b.getAttribute('data-action') === action
+        ) {
+          return b;
+        }
+      }
+      return null;
+    }
+
+    function setCodeActionButtonIdle(btn) {
+      const defaultLabel = btn.getAttribute('data-default-label') || 'Copy';
+      const defaultTitle = btn.getAttribute('data-default-title') || defaultLabel;
+      const defaultAria = btn.getAttribute('data-default-aria-label') || defaultTitle;
+      btn.textContent = defaultLabel;
+      btn.disabled = false;
+      btn.setAttribute('data-action-state', 'idle');
+      btn.classList.remove('ok');
+      btn.classList.remove('error');
+      btn.title = defaultTitle;
+      btn.setAttribute('title', defaultTitle);
+      btn.setAttribute('aria-label', defaultAria);
+    }
+
+    function clearCodeActionNote(wrapEl) {
+      if (!wrapEl || !wrapEl.querySelector) return;
+      const existing = wrapEl.querySelector('.code-action-note');
+      if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+    }
+
+    function showCodeActionNote(wrapEl, message) {
+      if (!wrapEl) return;
+      let note = wrapEl.querySelector ? wrapEl.querySelector('.code-action-note') : null;
+      if (!note) {
+        note = document.createElement('div');
+        note.setAttribute('class', 'code-action-note');
+        note.setAttribute('role', 'alert');
+        wrapEl.appendChild(note);
+      }
+      note.textContent = message;
+    }
+
+    function openCodeStagingPreview(wrapEl, stagedText, sessionId, itemId, blockIndex) {
+      if (!wrapEl) return;
+      const existing = wrapEl.querySelector ? wrapEl.querySelector('.code-stage-box') : null;
+      if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+      const box = document.createElement('div');
+      box.setAttribute('class', 'code-stage-box');
+
+      const notice = document.createElement('div');
+      notice.setAttribute('class', 'code-stage-notice');
+      notice.textContent = 'Multiline snippet staged locally so embedded newlines cannot auto-submit in a terminal. Edit or copy it manually (Ctrl+C / Cmd+C).';
+
+      const ta = document.createElement('textarea');
+      ta.setAttribute('class', 'code-stage-textarea');
+      ta.setAttribute('aria-label', 'Staged multiline command preview');
+      ta.value = String(stagedText || '');
+
+      const actions = document.createElement('div');
+      actions.setAttribute('class', 'code-stage-actions');
+
+      const copyOrigBtn = document.createElement('button');
+      copyOrigBtn.setAttribute('type', 'button');
+      copyOrigBtn.setAttribute('class', 'code-action-btn');
+      copyOrigBtn.textContent = 'Copy original';
+      copyOrigBtn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        const copyBtn = findLiveCodeActionButton(sessionId, itemId, blockIndex, 'copy');
+        if (copyBtn) copyBtn.click();
+      });
+
+      const closeBtn = document.createElement('button');
+      closeBtn.setAttribute('type', 'button');
+      closeBtn.setAttribute('class', 'code-action-btn');
+      closeBtn.textContent = 'Close';
+      closeBtn.addEventListener('click', (e) => {
+        if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+        if (box.parentNode) box.parentNode.removeChild(box);
+      });
+
+      actions.appendChild(copyOrigBtn);
+      actions.appendChild(closeBtn);
+      box.appendChild(notice);
+      box.appendChild(ta);
+      box.appendChild(actions);
+      wrapEl.appendChild(box);
+      announceCopyStatus('Multiline snippet staged in editable preview.');
+    }
+
+    function handleCodeBlockActionResult(msg) {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      const sessionId = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+      const itemId = typeof msg.itemId === 'string' ? msg.itemId : '';
+      const action = typeof msg.action === 'string' ? msg.action : '';
+      const blockIndex = typeof msg.blockIndex === 'number' ? msg.blockIndex : -1;
+      if (!requestId) return;
+
+      const pending = pendingCodeActionRequests.get(requestId);
+      if (!pending) return;
+      if (
+        pending.sessionId !== sessionId ||
+        pending.itemId !== itemId ||
+        pending.blockIndex !== blockIndex ||
+        pending.action !== action
+      ) {
+        return;
+      }
+      pendingCodeActionRequests.delete(requestId);
+      if (lastRenderedSessionId !== sessionId) return;
+
+      const liveBtn = findLiveCodeActionButton(sessionId, itemId, blockIndex, action);
+      if (!liveBtn || liveBtn !== pending.buttonEl) return;
+
+      clearCodeActionTimer(sessionId, itemId, blockIndex, action);
+
+      if (msg.ok === true) {
+        clearCodeActionNote(pending.wrapEl);
+        if (msg.status === 'staged') {
+          setCodeActionButtonIdle(liveBtn);
+          openCodeStagingPreview(pending.wrapEl, msg.stagedText || '', sessionId, itemId, blockIndex);
+          return;
+        }
+        if (msg.status === 'cancelled') {
+          setCodeActionButtonIdle(liveBtn);
+          announceCopyStatus('Command execution cancelled.');
+          return;
+        }
+        const okLabel = action === 'copy' ? 'Copied' : action === 'paste' ? 'Pasted' : 'Ran';
+        const okMsg =
+          action === 'copy'
+            ? 'Copied code block.'
+            : action === 'paste'
+              ? 'Pasted command into terminal without running.'
+              : 'Sent command to compatible terminal.';
+        liveBtn.textContent = okLabel;
+        liveBtn.disabled = false;
+        liveBtn.setAttribute('data-action-state', 'ok');
+        liveBtn.classList.remove('error');
+        liveBtn.classList.add('ok');
+        announceCopyStatus(okMsg);
+
+        const timerKey = makeCodeActionKey(sessionId, itemId, blockIndex, action);
+        const timer = setTimeout(() => {
+          codeActionResetTimers.delete(timerKey);
+          if (lastRenderedSessionId !== sessionId) return;
+          const currentBtn = findLiveCodeActionButton(sessionId, itemId, blockIndex, action);
+          if (currentBtn && currentBtn === liveBtn && currentBtn.getAttribute('data-action-state') === 'ok') {
+            setCodeActionButtonIdle(currentBtn);
+          }
+        }, COPY_FEEDBACK_RESET_MS);
+        codeActionResetTimers.set(timerKey, timer);
+        return;
+      }
+
+      const errText =
+        typeof msg.error === 'string' && msg.error.trim().length > 0
+          ? msg.error.trim()
+          : 'Action failed.';
+      liveBtn.textContent = 'Retry';
+      liveBtn.disabled = false;
+      liveBtn.setAttribute('data-action-state', 'error');
+      liveBtn.classList.remove('ok');
+      liveBtn.classList.add('error');
+      liveBtn.title = errText + ' — click to retry';
+      liveBtn.setAttribute('title', errText + ' — click to retry');
+      showCodeActionNote(pending.wrapEl, errText);
+      announceCopyStatus(errText);
+    }
+
     function makeDisclosureKey(sessionId, entryId, kind) {
       return JSON.stringify([String(sessionId || ''), String(entryId || ''), String(kind || '')]);
     }
@@ -1251,13 +1659,19 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
           ? 'Astra plan'
           : String(item.title || 'Helium execution pass');
         const stepOpen = getDisclosureOpen(sessionId, entryKey, 'step', false) ? ' open' : '';
+        const mdOpts = {
+          codeBlockActions: true,
+          fileLinks: true,
+          sessionId,
+          entryId: rawEntryId,
+        };
         const detailsHtml = '<details class="compact-step"' + stepOpen +
           (showCopyBtn ? '' : ' data-timeline-key="' + eidAttr + '"') +
           ' data-session-id="' + sidAttr + '"' +
           ' data-entry-id="' + eidAttr + '"' +
           ' data-disclosure-kind="step">' +
           '<summary' + (showCopyBtn ? ' class="has-copy-btn"' : '') + '>' + badge + '</summary>' +
-          '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown) + '</div></details>';
+          '<div class="md-body" style="margin-top:6px;">' + renderMarkdown(item.markdown, mdOpts) + '</div></details>';
         if (!showCopyBtn) return detailsHtml;
         return '<div class="compact-step-wrap" data-timeline-key="' + eidAttr + '">' +
           detailsHtml +
@@ -1300,12 +1714,13 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
           (item.reviewSkipReason ? ': ' + escapeHtml(item.reviewSkipReason) : '') +
           '</div>';
       }
+      const inlineOpts = { fileLinks: true, sessionId, entryId: rawEntryId };
       if (item.docsUpdated && item.docsUpdated.length > 0) {
         footerHtml += '<div style="margin-top:8px;padding-top:6px;border-top:1px solid var(--border);font-size:11px;">' +
           '<div style="font-weight:700;color:var(--muted);margin-bottom:4px;">Docs Updated (' + item.docsUpdated.length + ')</div>' +
           item.docsUpdated.map((d) =>
             '<div style="margin-bottom:3px;display:flex;justify-content:space-between;gap:6px;align-items:baseline;">' +
-              '<span><button class="link-btn doc-jump-btn" data-file="' + escapeHtml(d.file) + '">' + escapeHtml(d.file) + '</button> — ' + renderInlineMarkdown(d.summary) + '</span>' +
+              '<span><button class="link-btn doc-jump-btn" data-file="' + escapeHtml(d.file) + '">' + escapeHtml(d.file) + '</button> — ' + renderInlineMarkdown(d.summary, inlineOpts) + '</span>' +
               '<span class="pill">' + (d.location_source === 'agents_md' ? 'per AGENTS.md' : 'inferred') + '</span>' +
             '</div>'
           ).join('') +
@@ -1327,14 +1742,20 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
           ' data-disclosure-kind="notes"' +
           ' style="margin-top:5px;font-size:11px;color:var(--muted);"><summary>' +
           item.optionalNotes.length + ' optional non-blocking note(s)</summary><ul style="margin:4px 0 0 16px;padding:0;">' +
-          item.optionalNotes.map((n) => '<li>' + renderInlineMarkdown(n) + '</li>').join('') +
+          item.optionalNotes.map((n) => '<li>' + renderInlineMarkdown(n, inlineOpts) + '</li>').join('') +
           '</ul></details>';
       }
 
+      const mdOpts = {
+        codeBlockActions: true,
+        fileLinks: true,
+        sessionId,
+        entryId: rawEntryId,
+      };
       return '<div class="' + cls + '" data-timeline-key="' + eidAttr + '">' +
         '<div class="msg-header"><span class="role-badge role-' + escapeHtml(item.role) + '">' + escapeHtml(roleLabel) + '</span>' +
         headerRight + '</div>' +
-        '<div class="md-body">' + renderMarkdown(item.markdown) + '</div>' +
+        '<div class="md-body">' + renderMarkdown(item.markdown, mdOpts) + '</div>' +
         footerHtml +
         '</div>';
     }
@@ -1378,6 +1799,86 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
             sessionId: sid,
             itemId,
           });
+        });
+      });
+
+      entryEl.querySelectorAll('.code-action-btn').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          if (btn.disabled || btn.getAttribute('data-action-state') === 'pending') return;
+
+          const action = btn.getAttribute('data-action');
+          if (action !== 'copy' && action !== 'paste' && action !== 'run') return;
+
+          const sid = btn.getAttribute('data-session-id') || sessionId;
+          const itemId = btn.getAttribute('data-entry-id') || '';
+          const blockIndexRaw = btn.getAttribute('data-block-index');
+          const blockIndex = blockIndexRaw !== null ? Number(blockIndexRaw) : -1;
+          if (!sid || !itemId || !Number.isInteger(blockIndex) || blockIndex < 0) return;
+          if (lastRenderedSessionId !== sid) return;
+
+          let wrapEl = null;
+          const wraps = entryEl.querySelectorAll ? entryEl.querySelectorAll('.md-code-wrap') : [];
+          for (let i = 0; i < wraps.length; i++) {
+            if (wraps[i].getAttribute('data-block-index') === String(blockIndex)) {
+              wrapEl = wraps[i];
+              break;
+            }
+          }
+
+          clearCodeActionTimer(sid, itemId, blockIndex, action);
+          clearCodeActionNote(wrapEl);
+
+          const requestId = 'code-' + (++codeActionSeq) + '-' + Date.now();
+          pendingCodeActionRequests.set(requestId, {
+            sessionId: sid,
+            itemId,
+            blockIndex,
+            action,
+            buttonEl: btn,
+            wrapEl,
+          });
+
+          const pendingLabel = action === 'copy' ? 'Copying…' : action === 'paste' ? 'Pasting…' : 'Running…';
+          btn.textContent = pendingLabel;
+          btn.disabled = true;
+          btn.setAttribute('data-action-state', 'pending');
+          btn.classList.remove('ok');
+          btn.classList.remove('error');
+
+          const msgType = action === 'copy' ? 'copyCodeBlock' : action === 'paste' ? 'pasteCodeBlock' : 'runCodeBlock';
+          vscode.postMessage({
+            type: msgType,
+            requestId,
+            sessionId: sid,
+            itemId,
+            blockIndex,
+          });
+        });
+      });
+
+      entryEl.querySelectorAll('.md-file-ref').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+          const ref = btn.getAttribute('data-file-ref');
+          if (!ref) return;
+          const lineAttr = btn.getAttribute('data-file-line');
+          const colAttr = btn.getAttribute('data-file-col');
+          const sid = btn.getAttribute('data-session-id') || sessionId;
+          const msg = {
+            type: 'openFileRef',
+            ref,
+            sessionId: sid,
+          };
+          if (lineAttr !== null && lineAttr !== '') {
+            const lineNum = Number(lineAttr);
+            if (Number.isFinite(lineNum) && lineNum >= 1) msg.line = Math.floor(lineNum);
+          }
+          if (colAttr !== null && colAttr !== '') {
+            const colNum = Number(colAttr);
+            if (Number.isFinite(colNum) && colNum >= 1) msg.col = Math.floor(colNum);
+          }
+          vscode.postMessage(msg);
         });
       });
 
@@ -1575,20 +2076,20 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         .replace(/"/g, '&quot;');
     }
 
-    function renderMarkdown(str) {
+    function renderMarkdown(str, opts) {
       const text = String(str || '');
       const renderer = globalThis.AgentBridgeMarkdown;
       if (renderer && typeof renderer.renderSafeMarkdown === 'function') {
-        return renderer.renderSafeMarkdown(text);
+        return renderer.renderSafeMarkdown(text, opts);
       }
       return escapeHtml(text).replace(/\\n/g, '<br/>');
     }
 
-    function renderInlineMarkdown(str) {
+    function renderInlineMarkdown(str, opts) {
       const text = String(str || '');
       const renderer = globalThis.AgentBridgeMarkdown;
       if (renderer && typeof renderer.renderSafeInlineMarkdown === 'function') {
-        return renderer.renderSafeInlineMarkdown(text);
+        return renderer.renderSafeInlineMarkdown(text, opts);
       }
       return escapeHtml(text);
     }
@@ -2198,6 +2699,8 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         renderTelemetry();
       } else if (msg.type === 'copyTimelineMessageResult') {
         handleCopyTimelineMessageResult(msg);
+      } else if (msg.type === 'codeBlockActionResult') {
+        handleCodeBlockActionResult(msg);
       }
     });
 

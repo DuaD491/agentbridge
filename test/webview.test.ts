@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
 import {
+  extractCodeBlocks,
+  extractFileLocation,
   renderSafeInlineMarkdown,
   renderSafeMarkdown,
 } from '../src/markdown/markdownRenderer.js';
@@ -868,6 +871,9 @@ function loadSidebarProviderClass(vscodeStub: any): any {
   const mod = { exports: {} as any };
   const fakeRequire = (id: string) => {
     if (id === 'vscode') return vscodeStub;
+    if (id === '../markdown/markdownRenderer.js') {
+      return { extractCodeBlocks, extractFileLocation };
+    }
     if (id === '../orchestrator/schemas.js') {
       return {
         clampAstraEffort: (v: any) => v,
@@ -1290,4 +1296,528 @@ test('AgentBridgeSidebarProvider resolves copyTimelineMessage verbatim by sessio
   });
   assert.deepEqual(errorPopups, []);
   assert.equal(telemetryCalls, telemetryBefore, 'copy must not touch telemetry');
+});
+
+test('Webview code block actions send ID-only messages, stage multiline paste safely, preserve disclosures, and open file refs', () => {
+  const { byId, timeline, postedMessages, sendState, sendMessage, flushTimers } = createWebviewHarness();
+
+  const entries = [
+    {
+      id: 'plan-code-1',
+      timestamp: '2026-12-20T22:00:00.000Z',
+      role: 'astra',
+      kind: 'plan_handoff',
+      markdown: [
+        'Run tests for `src/webview/sidebarProvider.ts:173`:',
+        '',
+        '```bash',
+        'npm test',
+        '```',
+        '',
+        '```bash',
+        'cd src',
+        'npm test',
+        '```',
+        '',
+        '```ts',
+        'const x = 1;',
+        '```',
+      ].join('\n'),
+    },
+  ];
+
+  sendState({ sessionId: 'sess-x', phase: 'idle', timeline: entries });
+
+  const planDetails = timeline.querySelector('details[data-entry-id="plan-code-1"][data-disclosure-kind="step"]')!;
+  assert.ok(planDetails);
+  planDetails.toggleOpen(true);
+
+  const actionBtns = timeline.querySelectorAll('.code-action-btn');
+  // Block 0 (bash single): Copy, Paste, Run; Block 1 (bash multiline): Copy, Stage, Run all; Block 2 (ts): Copy only
+  assert.equal(actionBtns.length, 7);
+
+  // Clicking single-line Paste sends ID-only payload (no command text!) and does not collapse disclosure
+  const paste0 = actionBtns.find(
+    (b) => b.getAttribute('data-block-index') === '0' && b.getAttribute('data-action') === 'paste'
+  )!;
+  postedMessages.length = 0;
+  paste0.click();
+  assert.equal(planDetails.open, true);
+  assert.equal(postedMessages.length, 1);
+  assert.equal(postedMessages[0].type, 'pasteCodeBlock');
+  assert.equal(postedMessages[0].sessionId, 'sess-x');
+  assert.equal(postedMessages[0].itemId, 'plan-code-1');
+  assert.equal(postedMessages[0].blockIndex, 0);
+  assert.equal(postedMessages[0].command, undefined);
+
+  sendMessage({
+    type: 'codeBlockActionResult',
+    action: 'paste',
+    requestId: postedMessages[0].requestId,
+    sessionId: 'sess-x',
+    itemId: 'plan-code-1',
+    blockIndex: 0,
+    ok: true,
+    status: 'pasted',
+  });
+  assert.equal(paste0.textContent, 'Pasted');
+  assert.equal(paste0.classList.contains('ok'), true);
+  flushTimers();
+  assert.equal(paste0.textContent, 'Paste');
+
+  // Multiline Stage/Paste opens editable staging preview with textarea.value set safely
+  const stage1 = actionBtns.find(
+    (b) => b.getAttribute('data-block-index') === '1' && b.getAttribute('data-action') === 'paste'
+  )!;
+  assert.equal(stage1.getAttribute('data-default-label'), 'Stage');
+  assert.equal(stage1.getAttribute('data-can-direct-paste'), 'false');
+  postedMessages.length = 0;
+  stage1.click();
+  sendMessage({
+    type: 'codeBlockActionResult',
+    action: 'paste',
+    requestId: postedMessages[0].requestId,
+    sessionId: 'sess-x',
+    itemId: 'plan-code-1',
+    blockIndex: 1,
+    ok: true,
+    status: 'staged',
+    stagedText: 'cd src\nnpm test <script>alert(1)</script>',
+  });
+  const stageTa = timeline.querySelector('.code-stage-textarea')!;
+  assert.ok(stageTa, 'staging preview textarea must render');
+  assert.equal(stageTa.value, 'cd src\nnpm test <script>alert(1)</script>');
+  assert.equal(stageTa.innerHTML, '', 'staged text must be assigned to .value, not innerHTML');
+
+  // Error feedback renders safely as alert textContent
+  const run0 = actionBtns.find(
+    (b) => b.getAttribute('data-block-index') === '0' && b.getAttribute('data-action') === 'run'
+  )!;
+  postedMessages.length = 0;
+  run0.click();
+  sendMessage({
+    type: 'codeBlockActionResult',
+    action: 'run',
+    requestId: postedMessages[0].requestId,
+    sessionId: 'sess-x',
+    itemId: 'plan-code-1',
+    blockIndex: 0,
+    ok: false,
+    error: 'Workspace Trust required',
+  });
+  assert.equal(run0.textContent, 'Retry');
+  assert.equal(byId.get('copyLiveRegion')!.textContent, 'Workspace Trust required');
+
+  // File reference button posts openFileRef with line number and session ID
+  const fileBtn = timeline.querySelector('.md-file-ref')!;
+  assert.ok(fileBtn);
+  postedMessages.length = 0;
+  fileBtn.click();
+  assert.deepEqual(JSON.parse(JSON.stringify(postedMessages)), [
+    {
+      type: 'openFileRef',
+      ref: 'src/webview/sidebarProvider.ts:173',
+      sessionId: 'sess-x',
+      line: 173,
+    },
+  ]);
+});
+
+test('AgentBridgeSidebarProvider validates code block actions, terminal safety, Workspace Trust, and shell compatibility', async () => {
+  const clipboardWrites: string[] = [];
+  const posted: any[] = [];
+  const createdTerminals: Array<{ opts: any; shown: boolean[]; sent: Array<{ text: string; addNewLine: boolean }> }> = [];
+  let startExecCb: ((e: any) => void) | undefined;
+  let endExecCb: ((e: any) => void) | undefined;
+  let closeTermCb: ((t: any) => void) | undefined;
+  let modalAnswer: string | undefined = 'Run All Commands';
+
+  const makeFakeTerminal = (opts: any) => {
+    const rec = { opts, shown: [] as boolean[], sent: [] as Array<{ text: string; addNewLine: boolean }> };
+    createdTerminals.push(rec);
+    const term = {
+      name: opts.name,
+      creationOptions: opts,
+      show: (preserveFocus?: boolean) => rec.shown.push(Boolean(preserveFocus)),
+      sendText: (text: string, addNewLine?: boolean) => rec.sent.push({ text, addNewLine: addNewLine !== false }),
+    };
+    return term;
+  };
+
+  const liveTerminals: any[] = [];
+  const vscodeStub = {
+    env: {
+      shell: '/bin/bash',
+      clipboard: { writeText: async (t: string) => { clipboardWrites.push(t); } },
+    },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [{ name: 'repo', uri: { fsPath: process.cwd() } }],
+    },
+    window: {
+      terminals: liveTerminals,
+      showErrorMessage: () => {},
+      showWarningMessage: async (_msg: string, _opts?: any, ...items: string[]) =>
+        items.includes(modalAnswer || '') ? modalAnswer : undefined,
+      createTerminal: (opts: any) => {
+        const t = makeFakeTerminal(opts);
+        liveTerminals.push(t);
+        return t;
+      },
+      onDidCloseTerminal: (cb: any) => { closeTermCb = cb; return { dispose: () => {} }; },
+      onDidStartTerminalShellExecution: (cb: any) => { startExecCb = cb; return { dispose: () => {} }; },
+      onDidEndTerminalShellExecution: (cb: any) => { endExecCb = cb; return { dispose: () => {} }; },
+    },
+    commands: { executeCommand: async () => {} },
+    ConfigurationTarget: { Global: 1 },
+  };
+
+  const Provider = loadSidebarProviderClass(vscodeStub);
+  const md = [
+    '```bash',
+    'npm test',
+    '```',
+    '',
+    '```bash',
+    'cd src',
+    'npm test',
+    '```',
+    '',
+    '```bash',
+    'echo \x1b[31mhidden\x1b[0m',
+    '```',
+    '',
+    '```cmd',
+    'dir /b',
+    '```',
+    '',
+    '```ts',
+    'console.log(1);',
+    '```',
+  ].join('\n');
+
+  const snapshot = {
+    sessionId: 'sess-term',
+    sessionWorkspacePath: process.cwd(),
+    timeline: [{ id: 'msg-1', role: 'astra', kind: 'message', markdown: md }],
+  };
+
+  const handlerRef: { fn?: (msg: any) => Promise<void> } = {};
+  const provider = new Provider({
+    extensionUri: {},
+    orchestrator: { on: () => {}, getStateSnapshot: () => snapshot, listSavedSessions: () => [] },
+    telemetry: { getSummary: async () => ({}) },
+    usageManager: { on: () => {} },
+    promptStore: { isCustomized: () => false, getPath: () => '' },
+    refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+    startupWarnings: [],
+  });
+  provider.resolveWebviewView({
+    webview: {
+      options: {},
+      html: '',
+      onDidReceiveMessage: (cb: any) => { handlerRef.fn = cb; },
+      postMessage: async (m: any) => { posted.push(m); return true; },
+    },
+  });
+  const send = handlerRef.fn!;
+
+  // Copy exact block without fences (even non-shell TS block)
+  await send({ type: 'copyCodeBlock', requestId: 'c1', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 4, command: 'FORGED' });
+  assert.equal(clipboardWrites.at(-1), 'console.log(1);\n');
+  assert.equal(posted.at(-1).ok, true);
+
+  // Paste single-line command without newline and ignore forged command string
+  await send({ type: 'pasteCodeBlock', requestId: 'p1', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 0, command: 'rm -rf /' });
+  assert.equal(createdTerminals.length, 1);
+  assert.deepEqual(createdTerminals[0].sent, [{ text: 'npm test', addNewLine: false }]);
+  assert.equal(posted.at(-1).status, 'pasted');
+
+  // Multiline Paste NEVER calls terminal.sendText; returns staged text instead
+  await send({ type: 'pasteCodeBlock', requestId: 'p2', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 1 });
+  assert.equal(createdTerminals[0].sent.length, 1);
+  assert.equal(posted.at(-1).status, 'staged');
+  assert.equal(posted.at(-1).stagedText, 'cd src\nnpm test');
+
+  // Busy managed terminal is NOT reused -> creates a fresh compatible terminal
+  startExecCb?.({ terminal: liveTerminals[0] });
+  await send({ type: 'runCodeBlock', requestId: 'r1', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 0 });
+  assert.equal(createdTerminals.length, 2, 'must not inject into busy terminal');
+  assert.deepEqual(createdTerminals[1].sent, [{ text: 'npm test', addNewLine: true }]);
+  endExecCb?.({ terminal: liveTerminals[0] });
+
+  // Multiline Run requires modal confirmation; cancel does not execute
+  modalAnswer = undefined;
+  await send({ type: 'runCodeBlock', requestId: 'r2', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 1 });
+  assert.equal(posted.at(-1).status, 'cancelled');
+  assert.equal(createdTerminals[0].sent.length, 1);
+
+  // Confirming multiline Run executes in idle managed terminal
+  modalAnswer = 'Run All Commands';
+  await send({ type: 'runCodeBlock', requestId: 'r3', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 1 });
+  assert.equal(posted.at(-1).status, 'ran');
+  assert.deepEqual(createdTerminals[0].sent.at(-1), { text: 'cd src\nnpm test', addNewLine: true });
+
+  // Hidden control sequences rejected on both Paste and Run
+  await send({ type: 'pasteCodeBlock', requestId: 'p3', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 2 });
+  assert.equal(posted.at(-1).ok, false);
+  await send({ type: 'runCodeBlock', requestId: 'r4', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 2 });
+  assert.equal(posted.at(-1).ok, false);
+
+  // Non-shell block rejected on Run
+  await send({ type: 'runCodeBlock', requestId: 'r5', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 4 });
+  assert.equal(posted.at(-1).ok, false);
+
+  // Incompatible shell (cmd on POSIX/WSL) rejected without silently running bash
+  if (process.platform !== 'win32') {
+    const beforeTerms = createdTerminals.length;
+    await send({ type: 'runCodeBlock', requestId: 'r6', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 3 });
+    assert.equal(posted.at(-1).ok, false);
+    assert.equal(createdTerminals.length, beforeTerms);
+  }
+
+  // Workspace Trust false refuses Run
+  vscodeStub.workspace.isTrusted = false;
+  await send({ type: 'runCodeBlock', requestId: 'r7', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 0 });
+  assert.equal(posted.at(-1).ok, false);
+  assert.ok(posted.at(-1).error.includes('Workspace Trust'));
+
+  // Stale session and out-of-range blockIndex rejected
+  vscodeStub.workspace.isTrusted = true;
+  await send({ type: 'runCodeBlock', requestId: 'r8', sessionId: 'stale', itemId: 'msg-1', blockIndex: 0 });
+  assert.equal(posted.at(-1).ok, false);
+  await send({ type: 'runCodeBlock', requestId: 'r9', sessionId: 'sess-term', itemId: 'msg-1', blockIndex: 99 });
+  assert.equal(posted.at(-1).ok, false);
+
+  closeTermCb?.(liveTerminals[0]);
+  provider.dispose();
+});
+
+test('AgentBridgeSidebarProvider validates workspace file references against traversal, encoded attacks, symlink escapes, UNC, schemes, and multi-root ambiguity', async () => {
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-fileref-'));
+  const wsA = path.join(tmpBase, 'ws-a');
+  const wsB = path.join(tmpBase, 'ws-b');
+  const outside = path.join(tmpBase, 'outside');
+  fs.mkdirSync(path.join(wsA, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(wsA, 'docs'), { recursive: true });
+  fs.mkdirSync(path.join(wsB, 'src'), { recursive: true });
+  fs.mkdirSync(outside, { recursive: true });
+
+  const fileA = path.join(wsA, 'src', 'app.ts');
+  const spacedFile = path.join(wsA, 'docs', 'my file.md');
+  const sharedA = path.join(wsA, 'src', 'shared.ts');
+  const sharedB = path.join(wsB, 'src', 'shared.ts');
+  const secretFile = path.join(outside, 'secret.txt');
+  fs.writeFileSync(fileA, 'line1\nline2\nline3\nline4\n', 'utf8');
+  fs.writeFileSync(spacedFile, '# Spaced\n', 'utf8');
+  fs.writeFileSync(sharedA, 'a\n', 'utf8');
+  fs.writeFileSync(sharedB, 'b\n', 'utf8');
+  fs.writeFileSync(secretFile, 'nope\n', 'utf8');
+
+  const symlinkEscape = path.join(wsA, 'src', 'escape.txt');
+  fs.symlinkSync(secretFile, symlinkEscape);
+
+  const opened: Array<{ fsPath: string; line: number; col: number }> = [];
+  const warnings: string[] = [];
+  let quickPickCalls = 0;
+
+  const vscodeStub = {
+    Uri: { file: (fsPath: string) => ({ fsPath }) },
+    Position: class { constructor(public line: number, public character: number) {} },
+    Range: class { constructor(public start: any, public end: any) {} },
+    workspace: {
+      isTrusted: true,
+      workspaceFolders: [
+        { name: 'ws-a', uri: { fsPath: wsA } },
+        { name: 'ws-b', uri: { fsPath: wsB } },
+      ],
+      openTextDocument: async (uri: any) => ({
+        uri,
+        lineCount: 4,
+        lineAt: () => ({ text: 'abcdef' }),
+      }),
+    },
+    window: {
+      showTextDocument: async (doc: any, opts: any) => {
+        opened.push({
+          fsPath: doc.uri.fsPath,
+          line: opts.selection.start.line,
+          col: opts.selection.start.character,
+        });
+      },
+      showWarningMessage: (msg: string) => { warnings.push(msg); },
+      showErrorMessage: (msg: string) => { warnings.push(msg); },
+      showQuickPick: async (items: any[]) => {
+        quickPickCalls++;
+        return items[1];
+      },
+    },
+    commands: { executeCommand: async () => {} },
+    ConfigurationTarget: { Global: 1 },
+  };
+
+  try {
+    const Provider = loadSidebarProviderClass(vscodeStub);
+    const snapshot = { sessionId: 's-files', sessionWorkspacePath: '', timeline: [] };
+    const handlerRef: { fn?: (msg: any) => Promise<void> } = {};
+    const provider = new Provider({
+      extensionUri: {},
+      orchestrator: { on: () => {}, getStateSnapshot: () => snapshot, listSavedSessions: () => [] },
+      telemetry: { getSummary: async () => ({}) },
+      usageManager: { on: () => {} },
+      promptStore: { isCustomized: () => false, getPath: () => '' },
+      refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+      getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+      startupWarnings: [],
+    });
+    provider.resolveWebviewView({
+      webview: {
+        options: {},
+        html: '',
+        onDidReceiveMessage: (cb: any) => { handlerRef.fn = cb; },
+        postMessage: async () => true,
+      },
+    });
+    const send = handlerRef.fn!;
+
+    // Valid relative path with line & col
+    await send({ type: 'openFileRef', ref: 'src/app.ts:2:3', sessionId: 's-files' });
+    assert.deepEqual(opened.at(-1), { fsPath: fs.realpathSync(fileA), line: 1, col: 2 });
+
+    // Valid local file:/// with #L anchor and %20 space
+    await send({ type: 'openFileRef', ref: `file://${spacedFile.replace(/ /g, '%20')}#L1`, sessionId: 's-files' });
+    assert.deepEqual(opened.at(-1), { fsPath: fs.realpathSync(spacedFile), line: 0, col: 0 });
+
+    // Valid escaped space relative path
+    await send({ type: 'openFileRef', ref: 'docs/my\\ file.md', sessionId: 's-files' });
+    assert.deepEqual(opened.at(-1), { fsPath: fs.realpathSync(spacedFile), line: 0, col: 0 });
+
+    // Line & col clamped to document bounds
+    await send({ type: 'openFileRef', ref: 'src/app.ts:999:999', sessionId: 's-files' });
+    assert.deepEqual(opened.at(-1), { fsPath: fs.realpathSync(fileA), line: 3, col: 6 });
+
+    // Multi-root ambiguity prompts QuickPick when session workspace isn't set
+    await send({ type: 'openFileRef', ref: 'src/shared.ts', sessionId: 's-files' });
+    assert.equal(quickPickCalls, 1);
+    assert.equal(opened.at(-1)?.fsPath, fs.realpathSync(sharedB));
+
+    // Multi-root prefers active session workspace without QuickPick
+    snapshot.sessionWorkspacePath = wsA;
+    await send({ type: 'openFileRef', ref: 'src/shared.ts', sessionId: 's-files' });
+    assert.equal(quickPickCalls, 1);
+    assert.equal(opened.at(-1)?.fsPath, fs.realpathSync(sharedA));
+
+    // Negative security cases MUST NOT open any file
+    const countBeforeBlocks = opened.length;
+    const blockedRefs = [
+      '../outside/secret.txt',
+      'src/%252e%252e/%252e%252e/outside/secret.txt',
+      'src/escape.txt', // symlink escape outside workspace
+      secretFile, // absolute path outside workspace
+      '\\\\server\\share\\file.ts', // UNC
+      '//server/share/file.ts', // protocol-relative
+      'file://evil.com/etc/passwd', // remote file: host
+      'command:workbench.action.terminal.new',
+      'vscode:file/etc/passwd',
+      'javascript:alert(1)',
+      'https://example.com/file.ts',
+      'src/missing.ts',
+      'src', // directory, not file
+      'bad%ZZencoding.ts',
+    ];
+    for (const ref of blockedRefs) {
+      await send({ type: 'openFileRef', ref, sessionId: 's-files' });
+      assert.equal(opened.length, countBeforeBlocks, `blocked ref must not open: ${ref}`);
+    }
+
+    // Stale session rejected
+    await send({ type: 'openFileRef', ref: 'src/app.ts', sessionId: 'stale-session' });
+    assert.equal(opened.length, countBeforeBlocks);
+
+    provider.dispose();
+  } finally {
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+  }
+});
+
+test('Webview styles clickable workspace file references with link blue and no underline while preserving external links and inline code formatting', () => {
+  const { html } = createWebviewHarness();
+  const styleMatch = html.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(styleMatch, 'inline style block must exist');
+  const css = styleMatch[1];
+
+  const getRules = (selector: string): string[] => {
+    const matches: string[] = [];
+    const ruleRe = /([^{}]+)\{([^}]*)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = ruleRe.exec(css)) !== null) {
+      const selectors = m[1].split(',').map((s) => s.trim());
+      if (selectors.includes(selector)) {
+        matches.push(m[2]);
+      }
+    }
+    assert.ok(matches.length > 0, `CSS rule for "${selector}" must exist`);
+    return matches;
+  };
+  const getRule = (selector: string): string => getRules(selector).join('\n');
+
+  // Base clickable file reference rule: theme-aware link blue, no underline, pointer cursor
+  const fileRefRule = getRule('.md-file-ref');
+  assert.match(fileRefRule, /color:\s*var\(--vscode-textLink-foreground,\s*#3794ff\);/);
+  assert.match(fileRefRule, /text-decoration:\s*none;/);
+  assert.match(fileRefRule, /cursor:\s*pointer;/);
+  assert.doesNotMatch(fileRefRule, /underline/);
+
+  // Hover, focus, and focus-visible use active link blue and no underline
+  const interactionRule = css.match(
+    /\.md-file-ref:hover,\s*\.md-file-ref:focus,\s*\.md-file-ref:focus-visible\s*\{([^}]*)\}/
+  );
+  assert.ok(interactionRule, 'combined hover/focus/focus-visible rule must exist');
+  assert.match(interactionRule[1], /color:\s*var\(--vscode-textLink-activeForeground,\s*#58a6ff\);/);
+  assert.match(interactionRule[1], /text-decoration:\s*none;/);
+  assert.doesNotMatch(interactionRule[1], /underline/);
+
+  // Subtle theme-aware hover background and accessible focus-visible outline preserved
+  const fileRefHoverRule = getRule('.md-file-ref:hover');
+  assert.match(fileRefHoverRule, /background:\s*var\(--vscode-toolbar-hoverBackground/);
+  const fileRefFocusVisibleRule = getRule('.md-file-ref:focus-visible');
+  assert.match(fileRefFocusVisibleRule, /outline:\s*1px solid var\(--vscode-focusBorder/);
+
+  // Inline code inside file refs (code paths and markdown file links containing <code>)
+  const fileRefCodeRule = getRule('.md-file-ref code');
+  assert.match(fileRefCodeRule, /color:\s*inherit;/);
+  assert.match(fileRefCodeRule, /text-decoration:\s*none;/);
+  assert.match(getRule('.md-file-ref-code:hover'), /background:\s*none;/);
+  assert.match(
+    getRule('.md-file-ref-code:hover > code'),
+    /background:\s*var\(--vscode-toolbar-hoverBackground/
+  );
+
+  // Inline code formatting preserved
+  const inlineCodeRule = getRule('.md-body :not(pre) > code');
+  assert.match(inlineCodeRule, /font-family:\s*var\(--vscode-editor-font-family/);
+  assert.match(inlineCodeRule, /background:\s*var\(--vscode-textCodeBlock-background/);
+  assert.match(inlineCodeRule, /border-radius:\s*3px;/);
+
+  // External links and unrelated .link-btn controls remain unchanged
+  const extLinkRule = getRule('.md-body a');
+  assert.match(extLinkRule, /color:\s*var\(--vscode-textLink-foreground/);
+  assert.match(extLinkRule, /text-decoration:\s*underline;/);
+  const extLinkHoverRule = getRule('.md-body a:hover');
+  assert.match(extLinkHoverRule, /color:\s*var\(--vscode-textLink-activeForeground/);
+  const linkBtnRule = getRule('.link-btn');
+  assert.match(linkBtnRule, /color:\s*var\(--vscode-textLink-foreground\);/);
+  assert.match(linkBtnRule, /text-decoration:\s*underline;/);
+
+  // All three rendered workspace file reference forms use .md-file-ref, external link stays <a>
+  const rendered = renderSafeMarkdown(
+    'Plain src/app.ts, code `src/index.ts`, link [guide](docs/guide.md), code-link [`src/lib.ts`](src/lib.ts), ext [docs](https://example.com).',
+    { fileLinks: true, sessionId: 'sess-style', entryId: 'entry-style' }
+  );
+  assert.match(rendered, /class="md-file-ref md-file-ref-plain"[^>]*data-file-ref="src\/app\.ts"/);
+  assert.match(rendered, /class="md-file-ref md-file-ref-code"[^>]*data-file-ref="src\/index\.ts"[^>]*><code>src\/index\.ts<\/code><\/button>/);
+  assert.match(rendered, /class="md-file-ref md-file-ref-link"[^>]*data-file-ref="docs\/guide\.md"/);
+  assert.match(rendered, /class="md-file-ref md-file-ref-link"[^>]*data-file-ref="src\/lib\.ts"[^>]*><code>src\/lib\.ts<\/code><\/button>/);
+  assert.match(rendered, /<a href="https:\/\/example\.com" target="_blank" rel="noopener noreferrer">docs<\/a>/);
 });
