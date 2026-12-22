@@ -1,6 +1,38 @@
 # AgentBridge (Astra • Helium • Sonnet / Neon / Sol)
 
-VS Code Extension orchestrating a seamless single-conversation coding pipeline across **Codex App Server** and **Antigravity's native harness**, with **Active AI Usage & Bottleneck Management**, **quota-aware failover & resumption**, and **safe Markdown chat rendering**:
+## Why AgentBridge?
+
+**Get more out of the AI subscriptions you’re already paying for.**
+
+If you already use **Codex** and **Google Antigravity**, AgentBridge lets you reserve **GPT-6.3 Astra** for reasoning, architecture, and planning while offloading implementation to **Gemini Helium** and independent verification to **Claude Sonnet** (or other available reviewers), reducing Codex consumption.
+
+| Stage | Default Model | Provider | Focus |
+| :--- | :--- | :--- | :--- |
+| **Planning** | GPT-6.3 Astra | Codex | Reasoning, architecture, and implementation spec |
+| **Implementation** | Gemini Helium | Antigravity | Workspace edits and test runs |
+| **Verification** *(optional)* | Claude Sonnet *(or Neon / Sol)* | Antigravity / Codex | Independent review of changes and Git delta |
+
+- **Independent review** — Optional third-pass checks catch issues before you accept changes, or skip when disabled or unnecessary.
+- **Automatic quota failover** — Shifts across available reviewer and coding pools based on live quotas, or waits until reset when pools are exhausted.
+- **Customization** — Edit role prompts, reviewer priority order, and model/effort settings independently.
+- **Single conversation** — Plan, implement, review, and iterate in one VS Code thread without copying context between tools.
+
+```mermaid
+flowchart TD
+    U["Your Request"] --> A["Plan: GPT-6.3 Astra"]
+    A --> H["Implement & Test: Gemini Helium"]
+    H --> R{"Review enabled & needed?"}
+    R -- "No (skip)" --> Done["Final Summary"]
+    R -- "Yes" --> V["Review: Sonnet / Neon / Sol"]
+    V -- "Approve" --> Done
+    V -- "Reject" --> H
+    V -. "Intervene" .-> A
+    Done -. "Follow-up / Intervene" .-> A
+```
+
+## Features & Architecture
+
+VS Code Extension orchestrating **Codex App Server** and **Antigravity's native harness**, with **Active AI Usage & Bottleneck Management**, **quota-aware failover & resumption**, and **safe Markdown chat rendering**:
 
 1. **Astra (`gpt-6.3-astra` in Codex)** — Main conversation partner & planner. Understands your request and emits a structured JSON handoff specifying Helium's implementation spec, review decision, and completion summary instructions (Astra's own planning effort is controlled by `agentbridge.astraEffort`, capped at `high`). Even when `astra.md` is customized, the immutable `high` effort cap and review policy are appended at runtime without modifying your file on disk.
 2. **Helium (`gemini-helium-high` in Antigravity)** — Executes code changes and runs tests inside your workspace using Antigravity's native CLI harness (`agy`).
