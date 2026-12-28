@@ -12,6 +12,7 @@ import {
 import { ChatSessionStore } from '../src/sessions/chatSessionStore.js';
 import { ProjectMemoryStore } from '../src/sessions/projectMemory.js';
 import { TelemetryStore } from '../src/telemetry/store.js';
+import { UsageJournal } from '../src/telemetry/usageJournal.js';
 import type {
   AstraTurnOutput,
   DiscoveredModel,
@@ -3215,5 +3216,462 @@ test('Project memory and task record continuity survive reviewer cross-family fa
     orch.dispose();
     store.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('UsageJournal: two independent collectors exclude same-pool overlaps, retain different pools, handle incomplete/stale records, and preserve zero deltas', () => {
+  const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-usage-journal-'));
+  const baseMs = Date.parse('2026-12-23T10:00:00.000Z');
+  const future5h = new Date(baseMs + 4 * 3600_000).toISOString();
+  const futureWk = new Date(baseMs + 5 * 86_400_000).toISOString();
+
+  const makeSnap = (
+    poolId: 'codex' | 'antigravity_claude' | 'antigravity_gemini',
+    provider: 'codex' | 'antigravity',
+    fetchedAtMs: number,
+    rem5h: number | null,
+    remWk: number | null,
+    opts?: { reset5h?: string | null; resetWk?: string | null; bucket5h?: string; bucketWk?: string; dur5h?: number; durWk?: number; valid5h?: boolean; validWk?: boolean; accountKey?: string | null }
+  ) => ({
+    poolId,
+    provider,
+    fetchedAtMs,
+    accountKey: opts?.accountKey ?? null,
+    fiveHour: {
+      valid: opts?.valid5h ?? rem5h !== null,
+      remainingPct: rem5h,
+      resetsAtIso: opts?.reset5h !== undefined ? opts.reset5h : future5h,
+      windowDurationMins: opts?.dur5h ?? 300,
+      bucketId: opts?.bucket5h ?? (poolId === 'codex' ? 'codex-primary' : `${poolId}-5h`),
+    },
+    weekly: {
+      valid: opts?.validWk ?? remWk !== null,
+      remainingPct: remWk,
+      resetsAtIso: opts?.resetWk !== undefined ? opts.resetWk : futureWk,
+      windowDurationMins: opts?.durWk ?? 10080,
+      bucketId: opts?.bucketWk ?? (poolId === 'codex' ? 'codex-secondary' : `${poolId}-wk`),
+    },
+  });
+
+  try {
+    const collectorA = new UsageJournal(storageDir, { collectorId: 'win-a', staleInFlightMs: 60_000 });
+    const collectorB = new UsageJournal(storageDir, { collectorId: 'win-b', staleInFlightMs: 60_000 });
+
+    // 1. Overlapping same-pool (codex): A finishes before B, B fails -> BOTH excluded (A from mean, B kept separate)
+    const ovA = collectorA.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      effort: 'medium',
+      startedAtMs: baseMs,
+    });
+    const ovB = collectorB.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'review',
+      stage: 'sol_reviewing',
+      modelId: 'gpt-6.2-sol',
+      effort: 'medium',
+      reviewerFamily: 'sol',
+      startedAtMs: baseMs + 200,
+    });
+    collectorA.finalizeTurn(ovA, {
+      outcome: 'success',
+      endedAtMs: baseMs + 500,
+      providerCallStartedAtMs: baseMs + 50,
+      providerCallEndedAtMs: baseMs + 450,
+      beforeSnapshot: makeSnap('codex', 'codex', baseMs + 20, 80, 90),
+      afterSnapshot: makeSnap('codex', 'codex', baseMs + 480, 70, 88),
+    });
+    collectorB.finalizeTurn(ovB, {
+      outcome: 'provider_error',
+      endedAtMs: baseMs + 900,
+      providerCallStartedAtMs: baseMs + 250,
+      providerCallEndedAtMs: baseMs + 850,
+      beforeSnapshot: makeSnap('codex', 'codex', baseMs + 220, 78, 90),
+      afterSnapshot: null,
+    });
+
+    // 2. Different pools overlapping (codex vs antigravity_gemini) -> BOTH remain countable!
+    const diffA = collectorA.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      effort: 'medium',
+      startedAtMs: baseMs + 2_000,
+    });
+    const diffB = collectorB.beginTurn({
+      poolId: 'antigravity_gemini',
+      provider: 'antigravity',
+      role: 'helium_coding',
+      stage: 'helium_coding',
+      modelId: 'gemini-helium-high',
+      effort: 'high',
+      startedAtMs: baseMs + 2_100,
+    });
+    collectorA.finalizeTurn(diffA, {
+      outcome: 'success',
+      endedAtMs: baseMs + 2_600,
+      providerCallStartedAtMs: baseMs + 2_050,
+      providerCallEndedAtMs: baseMs + 2_550,
+      beforeSnapshot: makeSnap('codex', 'codex', baseMs + 2_020, 70, 88),
+      afterSnapshot: makeSnap('codex', 'codex', baseMs + 2_580, 68, 87),
+    });
+    collectorB.finalizeTurn(diffB, {
+      outcome: 'success',
+      endedAtMs: baseMs + 2_700,
+      providerCallStartedAtMs: baseMs + 2_150,
+      providerCallEndedAtMs: baseMs + 2_650,
+      beforeSnapshot: makeSnap('antigravity_gemini', 'antigravity', baseMs + 2_120, 60, 80),
+      afterSnapshot: makeSnap('antigravity_gemini', 'antigravity', baseMs + 2_680, 60, 80), // legitimate zero delta!
+    });
+
+    // 3. Independent windows: 5h crosses reset, weekly valid -> 5h excluded, weekly counted!
+    const resetRec = collectorA.beginTurn({
+      poolId: 'antigravity_claude',
+      provider: 'antigravity',
+      role: 'review',
+      stage: 'sol_reviewing',
+      modelId: 'claude-sonnet-5-5-medium',
+      effort: 'medium',
+      reviewerFamily: 'sonnet',
+      startedAtMs: baseMs + 5_000,
+    });
+    collectorA.finalizeTurn(resetRec, {
+      outcome: 'success',
+      endedAtMs: baseMs + 5_500,
+      providerCallStartedAtMs: baseMs + 5_050,
+      providerCallEndedAtMs: baseMs + 5_450,
+      beforeSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 5_020, 40, 80, {
+        reset5h: new Date(baseMs + 5_200).toISOString(), // reset passes before afterFetchedAtMs
+        resetWk: futureWk,
+      }),
+      afterSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 5_480, 99, 77, {
+        reset5h: new Date(baseMs + 5 * 3600_000).toISOString(),
+        resetWk: futureWk,
+      }),
+    });
+
+    // 4. Independent windows: 5h valid, weekly increasing remaining -> 5h counted, weekly excluded!
+    const incRec = collectorA.beginTurn({
+      poolId: 'antigravity_claude',
+      provider: 'antigravity',
+      role: 'review',
+      stage: 'sol_reviewing',
+      modelId: 'claude-sonnet-5-5-medium',
+      effort: 'medium',
+      reviewerFamily: 'sonnet',
+      startedAtMs: baseMs + 6_000,
+    });
+    collectorA.finalizeTurn(incRec, {
+      outcome: 'success',
+      endedAtMs: baseMs + 6_500,
+      providerCallStartedAtMs: baseMs + 6_050,
+      providerCallEndedAtMs: baseMs + 6_450,
+      beforeSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 6_020, 90, 77),
+      afterSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 6_480, 86, 79),
+    });
+
+    // 5. Unknown reading on 5h, valid weekly on same sonnet group -> weekly adds to mean!
+    const unkRec = collectorA.beginTurn({
+      poolId: 'antigravity_claude',
+      provider: 'antigravity',
+      role: 'review',
+      stage: 'sol_reviewing',
+      modelId: 'claude-sonnet-5-5-medium',
+      effort: 'medium',
+      reviewerFamily: 'sonnet',
+      startedAtMs: baseMs + 7_000,
+    });
+    collectorA.finalizeTurn(unkRec, {
+      outcome: 'success',
+      endedAtMs: baseMs + 7_500,
+      providerCallStartedAtMs: baseMs + 7_050,
+      providerCallEndedAtMs: baseMs + 7_450,
+      beforeSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 7_020, null, 75, { valid5h: false }),
+      afterSnapshot: makeSnap('antigravity_claude', 'antigravity', baseMs + 7_480, 80, 74),
+    });
+
+    // 6. Active in-flight record on codex blocks a completed overlapping turn from being clean
+    const activeInfl = collectorB.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      effort: 'medium',
+      startedAtMs: baseMs + 10_000,
+    });
+    const blockedByInfl = collectorA.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      effort: 'medium',
+      startedAtMs: baseMs + 10_100,
+    });
+    collectorA.finalizeTurn(blockedByInfl, {
+      outcome: 'success',
+      endedAtMs: baseMs + 10_500,
+      providerCallStartedAtMs: baseMs + 10_150,
+      providerCallEndedAtMs: baseMs + 10_450,
+      beforeSnapshot: makeSnap('codex', 'codex', baseMs + 10_120, 68, 87),
+      afterSnapshot: makeSnap('codex', 'codex', baseMs + 10_480, 60, 85),
+    });
+
+    // 7. After staleInFlightMs elapses, a turn strictly AFTER the crashed window is clean again!
+    const afterStale = collectorA.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      effort: 'medium',
+      startedAtMs: baseMs + 80_000,
+    });
+    collectorA.finalizeTurn(afterStale, {
+      outcome: 'success',
+      endedAtMs: baseMs + 80_500,
+      providerCallStartedAtMs: baseMs + 80_050,
+      providerCallEndedAtMs: baseMs + 80_450,
+      beforeSnapshot: makeSnap('codex', 'codex', baseMs + 80_020, 60, 85),
+      afterSnapshot: makeSnap('codex', 'codex', baseMs + 80_480, 56, 83),
+    });
+    assert.ok(activeInfl);
+
+    // While active (at baseMs + 11_000), afterStale hasn't happened yet; active in-flight is counted.
+    const liveSummary = collectorA.getSummary(baseMs + 11_000);
+    assert.equal(liveSummary.activeInFlightCount, 1);
+    const liveAstra = liveSummary.groups.find((g) => g.modelId === 'gpt-6.3-astra' && g.role === 'astra_planning')!;
+    // diffA (2 pp 5h, 1 pp wk) is clean; ovA and blockedByInfl are excluded as overlap; afterStale overlaps active in-flight at t=11s!
+    assert.equal(liveAstra.fiveHour.sampleCount, 1);
+    assert.equal(liveAstra.fiveHour.meanDeltaPct, 2);
+    assert.equal(liveAstra.overlapExcludedTurns, 3);
+
+    // Once stale window passes (baseMs + 10_000 + 60_000 = 70_000), at baseMs + 85_000:
+    const summary = collectorB.getSummary(baseMs + 85_000);
+    assert.equal(summary.activeInFlightCount, 0);
+    assert.equal(summary.incompleteRecordCount, 1);
+
+    const astraGroup = summary.groups.find((g) => g.modelId === 'gpt-6.3-astra' && g.role === 'astra_planning')!;
+    assert.equal(astraGroup.successTurns, 4);
+    assert.equal(astraGroup.overlapExcludedTurns, 2); // ovA + blockedByInfl
+    assert.equal(astraGroup.incompleteTurns, 1); // crashed activeInfl
+    assert.equal(astraGroup.fiveHour.sampleCount, 2); // diffA (2) + afterStale (4) -> mean 3
+    assert.equal(astraGroup.fiveHour.meanDeltaPct, 3);
+    assert.equal(astraGroup.weekly.meanDeltaPct, 1.5); // diffA (1) + afterStale (2) -> mean 1.5
+
+    const solErrorGroup = summary.groups.find((g) => g.modelId === 'gpt-6.2-sol' && g.role === 'review')!;
+    assert.equal(solErrorGroup.providerErrorTurns, 1);
+    assert.equal(solErrorGroup.successTurns, 0);
+    assert.equal(solErrorGroup.fiveHour.sampleCount, 0);
+    assert.equal(solErrorGroup.fiveHour.meanDeltaPct, null);
+
+    const geminiGroup = summary.groups.find((g) => g.modelId === 'gemini-helium-high')!;
+    assert.equal(geminiGroup.fiveHour.sampleCount, 1);
+    assert.equal(geminiGroup.fiveHour.zeroDeltaCount, 1);
+    assert.equal(geminiGroup.fiveHour.meanDeltaPct, 0);
+    assert.equal(geminiGroup.weekly.meanDeltaPct, 0);
+
+    const sonnetGroup = summary.groups.find((g) => g.modelId === 'claude-sonnet-5-5-medium')!;
+    assert.equal(sonnetGroup.fiveHour.sampleCount, 1); // incRec (4 pp)
+    assert.equal(sonnetGroup.fiveHour.meanDeltaPct, 4);
+    assert.equal(sonnetGroup.fiveHour.excludedResetOrMismatch, 1);
+    assert.equal(sonnetGroup.fiveHour.excludedUnknown, 1);
+    assert.equal(sonnetGroup.weekly.sampleCount, 2); // resetRec (3 pp) + unkRec (1 pp) -> mean 2
+    assert.equal(sonnetGroup.weekly.meanDeltaPct, 2);
+    assert.equal(sonnetGroup.weekly.excludedIncreasing, 1);
+  } finally {
+    fs.rmSync(storageDir, { recursive: true, force: true });
+  }
+});
+
+test('ActiveUsageManager.readFreshPoolMeasurement bypasses cache and inflight coalescing, rejects synthetic/missing values, and respects timeout/abort', async () => {
+  const clock = new DeterministicClock();
+  let codexCalls = 0;
+  let resolveSlow!: (v: any) => void;
+  const slowPromise = new Promise<any>((resolve) => {
+    resolveSlow = resolve;
+  });
+
+  const mgr = new ActiveUsageManager(
+    {
+      readCodexRateLimits: () => {
+        codexCalls += 1;
+        if (codexCalls === 1) return slowPromise; // inflight call from getQuotaSnapshot
+        return Promise.resolve({
+          ordinaryUsageAllowed: true,
+          planType: 'plus',
+          primaryUsedPct: 22.5,
+          primaryWindowMins: 300,
+          primaryResetsAtUnix: Math.floor((clock.nowMs + 3600_000) / 1000),
+          primaryValid: true,
+          secondaryUsedPct: 0,
+          secondaryWindowMins: 10080,
+          secondaryResetsAtUnix: null,
+          secondaryValid: false, // missing/invalid secondary must NOT synthesize 100% remaining
+        });
+      },
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            // Missing weekly bucket must NOT synthesize 100% remaining
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: 0.75 },
+          ],
+        },
+      ],
+    },
+    { now: clock.now }
+  );
+
+  // Start an in-flight getQuotaSnapshot call
+  const inflightSnap = mgr.getQuotaSnapshot(true);
+  // Fresh pool measurement MUST NOT coalesce into the inflight slowPromise!
+  const codexMeas = await mgr.readFreshPoolMeasurement('codex', { timeoutMs: 500 });
+  assert.ok(codexMeas);
+  assert.equal(codexCalls, 2);
+  assert.equal(codexMeas.fiveHour.valid, true);
+  assert.equal(codexMeas.fiveHour.remainingPct, 77.5);
+  assert.equal(codexMeas.weekly.valid, false);
+  assert.equal(codexMeas.weekly.remainingPct, null);
+
+  // Complete inflight call cleanly
+  resolveSlow({
+    ordinaryUsageAllowed: true,
+    planType: 'plus',
+    primaryUsedPct: 90,
+    primaryWindowMins: 300,
+    primaryResetsAtUnix: null,
+    secondaryUsedPct: 90,
+    secondaryWindowMins: 10080,
+    secondaryResetsAtUnix: null,
+  });
+  await inflightSnap;
+
+  // Missing Antigravity bucket -> invalid (no synthetic 100%)
+  const gemMeas = await mgr.readFreshPoolMeasurement('antigravity_gemini', { timeoutMs: 500 });
+  assert.ok(gemMeas);
+  assert.equal(gemMeas.fiveHour.valid, true);
+  assert.equal(gemMeas.fiveHour.remainingPct, 75);
+  assert.equal(gemMeas.weekly.valid, false);
+  assert.equal(gemMeas.weekly.remainingPct, null);
+
+  // Slow provider bounded by timeout and abort
+  const hungMgr = new ActiveUsageManager({
+    readCodexRateLimits: () => new Promise(() => {}),
+    readAntigravityUsage: () => new Promise(() => {}),
+  });
+  const t0 = Date.now();
+  const timedOut = await hungMgr.readFreshPoolMeasurement('codex', { timeoutMs: 60 });
+  assert.equal(timedOut, null);
+  assert.ok(Date.now() - t0 < 500);
+
+  const ac = new AbortController();
+  const abPromise = hungMgr.readFreshPoolMeasurement('codex', { timeoutMs: 5000, signal: ac.signal });
+  setTimeout(() => ac.abort(), 20);
+  const aborted = await abPromise;
+  assert.equal(aborted, null);
+});
+
+test('UsageJournal handles unavailable coordination, bounded retention, conservative account grouping, and metadata-only export', async () => {
+  // 1. Unavailable coordination (storage path is a regular file)
+  const tmpFile = path.join(os.tmpdir(), `agentbridge-journal-block-${Date.now()}`);
+  fs.writeFileSync(tmpFile, 'not a dir', 'utf8');
+  try {
+    const blocked = new UsageJournal(tmpFile);
+    assert.equal(
+      blocked.beginTurn({
+        poolId: 'codex',
+        provider: 'codex',
+        role: 'astra_planning',
+        stage: 'astra_planning',
+        modelId: 'gpt-6.3-astra',
+      }),
+      null
+    );
+    const s = blocked.getSummary();
+    assert.equal(s.available, false);
+    assert.ok(s.unavailableReason);
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
+
+  // 2. Bounded retention, account grouping, and metadata-only TelemetryStore.exportBundle()
+  const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-journal-meta-'));
+  const store = new TelemetryStore(storageDir, { usageJournal: { maxRetainedRecords: 4 } });
+  try {
+    const j = store.getUsageJournal();
+    const baseMs = Date.parse('2026-12-23T12:00:00.000Z');
+    // Different known accounts do not overlap
+    const acc1 = j.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      accountKey: 'acct-1',
+      startedAtMs: baseMs,
+    });
+    const acc2 = j.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      accountKey: 'acct-2',
+      startedAtMs: baseMs + 100,
+    });
+    j.finalizeTurn(acc1, { outcome: 'success', endedAtMs: baseMs + 500 });
+    j.finalizeTurn(acc2, { outcome: 'success', endedAtMs: baseMs + 600 });
+    const acctSummary = j.getSummary(baseMs + 700);
+    assert.equal(acctSummary.excludedOverlapTotal, 0);
+
+    // Unknown accountKey conservatively overlaps with known accountKey
+    const unk = j.beginTurn({
+      poolId: 'codex',
+      provider: 'codex',
+      role: 'astra_planning',
+      stage: 'astra_planning',
+      modelId: 'gpt-6.3-astra',
+      accountKey: null,
+      startedAtMs: baseMs + 150,
+    });
+    j.finalizeTurn(unk, { outcome: 'success', endedAtMs: baseMs + 300 });
+    const consSummary = j.getSummary(baseMs + 700);
+    assert.ok(consSummary.excludedOverlapTotal >= 2);
+    assert.equal(consSummary.hasUnknownAccountScope, true);
+
+    // Add more completed records to trigger bounded retention
+    for (let i = 0; i < 6; i += 1) {
+      const r = j.beginTurn({
+        poolId: 'antigravity_gemini',
+        provider: 'antigravity',
+        role: 'helium_coding',
+        stage: 'helium_coding',
+        modelId: 'gemini-helium-high',
+        startedAtMs: baseMs + 10_000 + i * 1_000,
+      });
+      j.finalizeTurn(r, { outcome: 'success', endedAtMs: baseMs + 10_500 + i * 1_000 });
+    }
+    j.prune(baseMs + 20_000);
+    const pruned = j.getMetadataRecords(100);
+    assert.equal(pruned.length, 4);
+
+    // Verify metadata-only export contains modelQuotaUsage and no prompt/secret/diff keys
+    const bundle = (await store.exportBundle()) as any;
+    assert.ok(bundle.modelQuotaUsage);
+    assert.equal(bundle.modelQuotaUsage.metadataOnly, true);
+    assert.ok(Array.isArray(bundle.modelQuotaUsage.recentRecords));
+    const serialized = JSON.stringify(bundle.modelQuotaUsage);
+    assert.doesNotMatch(serialized, /userPrompt|diffText|transcript|apiKey|workspacePath/i);
+  } finally {
+    store.dispose();
+    fs.rmSync(storageDir, { recursive: true, force: true });
   }
 });

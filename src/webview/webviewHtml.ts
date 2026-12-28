@@ -1063,6 +1063,95 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       background: var(--card-bg);
     }
 
+    .quota-usage-note {
+      font-size: 10.5px;
+      color: var(--muted);
+      line-height: 1.4;
+      margin-bottom: 8px;
+    }
+
+    .quota-usage-warning {
+      font-size: 11px;
+      color: #e3b341;
+      border: 1px solid rgba(210, 153, 34, 0.45);
+      background: rgba(210, 153, 34, 0.1);
+      border-radius: 5px;
+      padding: 6px 8px;
+      margin-bottom: 8px;
+    }
+
+    .quota-usage-card {
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 8px;
+      background: var(--card-bg);
+      font-size: 11.5px;
+    }
+
+    .quota-usage-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 6px;
+      margin-bottom: 4px;
+      flex-wrap: wrap;
+    }
+
+    .quota-usage-model {
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11px;
+      font-weight: 700;
+      word-break: break-all;
+    }
+
+    .quota-usage-meta {
+      display: flex;
+      gap: 5px;
+      flex-wrap: wrap;
+      font-size: 10.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+
+    .quota-usage-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      margin-bottom: 5px;
+    }
+
+    .quota-usage-win {
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 6px;
+      background: rgba(128,128,128,0.06);
+    }
+
+    .quota-usage-win-lbl {
+      font-size: 9.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+
+    .quota-usage-win-val {
+      font-size: 12px;
+      font-weight: 700;
+      margin-top: 1px;
+    }
+
+    .quota-usage-win-sub {
+      font-size: 10px;
+      color: var(--muted);
+    }
+
+    .quota-usage-foot {
+      font-size: 10.5px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+
     .session-bar {
       display: flex;
       justify-content: space-between;
@@ -1264,6 +1353,14 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 
     <div class="section-title">Caught Issues by Gravity</div>
     <div id="gravityBars"></div>
+
+    <div class="section-title">Estimated Quota per Turn</div>
+    <div class="quota-usage-note">
+      Shared-pool estimates in percentage points (pp) per successful turn, not exact per-model billing. Provider rounding, precision limits, and delayed reporting affect readings (valid 0 pp deltas are retained). Begins at rollout with no inferred backfill. Same-pool turns overlapping across VS Code windows sharing this extension storage are excluded for both attempts. Separate hosts, other VS Code profiles, older builds, and external CLI activity are not coordinated.
+    </div>
+    <div id="modelQuotaUsageContainer">
+      <div style="color:var(--muted);font-size:11.5px;">No quota turn measurements recorded yet.</div>
+    </div>
 
     <div class="section-title">Recent Issues Caught</div>
     <div id="caughtIssuesContainer"></div>
@@ -3149,6 +3246,109 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       updateInterventionVisibility();
     }
 
+    function formatQuotaPoolLabel(poolId) {
+      if (poolId === 'codex') return 'Codex';
+      if (poolId === 'antigravity_claude') return 'Claude';
+      if (poolId === 'antigravity_gemini') return 'Gemini';
+      return String(poolId || 'unknown');
+    }
+
+    function formatWindowExclusions(win) {
+      if (!win) return '';
+      const parts = [];
+      if (win.excludedUnknown > 0) parts.push(win.excludedUnknown + ' unknown');
+      if (win.excludedResetOrMismatch > 0) parts.push(win.excludedResetOrMismatch + ' reset/mismatch');
+      if (win.excludedIncreasing > 0) parts.push(win.excludedIncreasing + ' rising');
+      return parts.join(', ');
+    }
+
+    function renderWindowMetric(label, win) {
+      const hasMean = win && win.sampleCount > 0 && win.meanDeltaPct !== null && win.meanDeltaPct !== undefined;
+      const valText = hasMean ? (Number(win.meanDeltaPct).toFixed(2) + ' pp') : 'No valid data';
+      const subParts = ['n=' + Number(win ? win.sampleCount : 0)];
+      if (win && win.zeroDeltaCount > 0) subParts.push(win.zeroDeltaCount + ' zero');
+      const excl = formatWindowExclusions(win);
+      if (excl) subParts.push('excl: ' + excl);
+      return '<div class="quota-usage-win">' +
+        '<div class="quota-usage-win-lbl">' + escapeHtml(label) + '</div>' +
+        '<div class="quota-usage-win-val">' + escapeHtml(valText) + '</div>' +
+        '<div class="quota-usage-win-sub">' + escapeHtml(subParts.join(' • ')) + '</div>' +
+        '</div>';
+    }
+
+    function renderModelQuotaUsage(usage) {
+      const container = document.getElementById('modelQuotaUsageContainer');
+      if (!container) return;
+      if (!usage) {
+        container.innerHTML = '<div style="color:var(--muted);font-size:11.5px;">No quota turn measurements recorded yet.</div>';
+        return;
+      }
+
+      const chunks = [];
+      if (usage.available === false) {
+        chunks.push(
+          '<div class="quota-usage-warning">Overlap coordination unavailable — new quota attribution is skipped' +
+          (usage.unavailableReason ? ' (' + escapeHtml(usage.unavailableReason) + ')' : '') +
+          '.</div>'
+        );
+      }
+
+      if (!usage.groups || usage.groups.length === 0) {
+        chunks.push('<div style="color:var(--muted);font-size:11.5px;">No quota turn measurements recorded yet (begins at rollout, no backfill).</div>');
+        container.innerHTML = chunks.join('');
+        return;
+      }
+
+      const summaryParts = [
+        'Records: ' + Number(usage.totalRecords || 0),
+        'Excluded overlaps: ' + Number(usage.excludedOverlapTotal || 0),
+      ];
+      if (usage.activeInFlightCount > 0) summaryParts.push('In flight: ' + usage.activeInFlightCount);
+      if (usage.incompleteRecordCount > 0) summaryParts.push('Incomplete: ' + usage.incompleteRecordCount);
+      if (usage.corruptRecordCount > 0) summaryParts.push('Corrupt skipped: ' + usage.corruptRecordCount);
+      if (usage.hasUnknownAccountScope) summaryParts.push('Account scope: conservative shared');
+      chunks.push('<div class="quota-usage-note" style="margin-bottom:6px;">' + escapeHtml(summaryParts.join(' • ')) + '</div>');
+
+      for (const g of usage.groups) {
+        const effortText = g.effort ? g.effort : 'unknown';
+        const tags = [g.roleLabel || g.role, 'effort: ' + effortText, formatQuotaPoolLabel(g.poolId)];
+        if (g.isThrottlePlanner) tags.push('throttle');
+        if (g.usedFallback) tags.push('fallback');
+
+        const outcomeParts = [];
+        if (g.providerErrorTurns > 0) outcomeParts.push('Errors: ' + g.providerErrorTurns);
+        if (g.quotaRejectedTurns > 0) outcomeParts.push('Quota rejects: ' + g.quotaRejectedTurns);
+        if (g.cancelledTurns > 0) outcomeParts.push('Cancelled: ' + g.cancelledTurns);
+        if (g.inFlightTurns > 0) outcomeParts.push('In flight: ' + g.inFlightTurns);
+        if (g.incompleteTurns > 0) outcomeParts.push('Incomplete: ' + g.incompleteTurns);
+
+        const footParts = [
+          'Successful turns: ' + Number(g.successTurns || 0),
+          'Excluded overlaps: ' + Number(g.overlapExcludedTurns || 0),
+        ];
+        if (outcomeParts.length > 0) {
+          footParts.push('Separate: ' + outcomeParts.join(', '));
+        }
+
+        chunks.push(
+          '<div class="quota-usage-card">' +
+            '<div class="quota-usage-head">' +
+              '<span class="quota-usage-model">' + escapeHtml(g.modelId) + '</span>' +
+              '<span class="pill">' + escapeHtml(formatQuotaPoolLabel(g.poolId)) + '</span>' +
+            '</div>' +
+            '<div class="quota-usage-meta">' + tags.map((t) => '<span class="pill">' + escapeHtml(t) + '</span>').join('') + '</div>' +
+            '<div class="quota-usage-grid">' +
+              renderWindowMetric('5h Mean (est.)', g.fiveHour) +
+              renderWindowMetric('Weekly Mean (est.)', g.weekly) +
+            '</div>' +
+            '<div class="quota-usage-foot">' + escapeHtml(footParts.join(' • ')) + '</div>' +
+          '</div>'
+        );
+      }
+
+      container.innerHTML = chunks.join('');
+    }
+
     function renderTelemetry() {
       if (!latestTelemetry) return;
       const s = latestTelemetry;
@@ -3188,6 +3388,8 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
             '<span style="width:26px;text-align:right;">' + count + '</span></div>';
         })
         .join('');
+
+      renderModelQuotaUsage(s.modelQuotaUsage);
 
       const issuesEl = document.getElementById('caughtIssuesContainer');
       if (!s.recentCaughtIssues || s.recentCaughtIssues.length === 0) {

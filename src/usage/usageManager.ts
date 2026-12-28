@@ -7,7 +7,9 @@ import type {
   BlockedPoolState,
   DiscoveredModel,
   LiveQuotaSnapshot,
+  PoolMeasurementSnapshot,
   PoolQuotaStatus,
+  PoolWindowReading,
   QuotaExhaustionInfo,
   QuotaPoolId,
   QuotaWindowStatus,
@@ -88,9 +90,11 @@ export interface QuotaProviders {
     primaryUsedPct: number;
     primaryWindowMins: number;
     primaryResetsAtUnix: number | null;
+    primaryValid?: boolean;
     secondaryUsedPct: number;
     secondaryWindowMins: number;
     secondaryResetsAtUnix: number | null;
+    secondaryValid?: boolean;
   }>;
   readAntigravityUsage: () => Promise<RawAntigravityUsageGroup[]>;
 }
@@ -546,6 +550,183 @@ export class ActiveUsageManager extends EventEmitter {
     } finally {
       this.inflight = null;
     }
+  }
+
+  /**
+   * Performs a direct, uncached, non-coalesced quota reading for a single pool.
+   * Never reuses cached snapshots or joins an in-flight getQuotaSnapshot() call,
+   * never synthesizes fallback percentages (50%/100%), and bounds latency by timeoutMs and signal.
+   */
+  public async readFreshPoolMeasurement(
+    poolId: QuotaPoolId,
+    options?: { timeoutMs?: number; signal?: AbortSignal; accountKey?: string | null }
+  ): Promise<PoolMeasurementSnapshot | null> {
+    if (options?.signal?.aborted) return null;
+    const timeoutMs = Math.max(50, options?.timeoutMs ?? 4000);
+    const accountKey = options?.accountKey ?? null;
+
+    const withBounds = <T>(promise: Promise<T>): Promise<T | null> => {
+      // Prevent unhandled rejection if the underlying provider rejects after timeout/abort.
+      promise.catch(() => {});
+      return new Promise<T | null>((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onAbort = () => finish(null);
+        const finish = (val: T | null) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (options?.signal) {
+            options.signal.removeEventListener('abort', onAbort);
+          }
+          resolve(val);
+        };
+
+        if (options?.signal) {
+          if (options.signal.aborted) {
+            finish(null);
+            return;
+          }
+          options.signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        timer = setTimeout(() => finish(null), timeoutMs);
+        promise.then(
+          (value) => finish(value),
+          () => finish(null)
+        );
+      });
+    };
+
+    const invalidReading = (error: string, bucketId: string | null = null): PoolWindowReading => ({
+      valid: false,
+      remainingPct: null,
+      resetsAtIso: null,
+      windowDurationMins: null,
+      bucketId,
+      error,
+    });
+
+    if (poolId === 'codex') {
+      const rl = await withBounds(this.providers.readCodexRateLimits());
+      const fetchedAtMs = this.now();
+      if (!rl || typeof rl !== 'object') return null;
+
+      const parseCodexWindow = (
+        usedPct: unknown,
+        windowMins: unknown,
+        resetsAtUnix: unknown,
+        explicitValid: boolean | undefined,
+        expectedBucketId: string
+      ): PoolWindowReading => {
+        if (explicitValid === false) {
+          return invalidReading('Provider did not report a valid window reading', expectedBucketId);
+        }
+        if (typeof usedPct !== 'number' || !Number.isFinite(usedPct) || usedPct < 0 || usedPct > 100) {
+          return invalidReading('Invalid or missing usedPercent', expectedBucketId);
+        }
+        if (typeof windowMins !== 'number' || !Number.isFinite(windowMins) || windowMins <= 0) {
+          return invalidReading('Invalid or missing windowDurationMins', expectedBucketId);
+        }
+        let resetsAtIso: string | null = null;
+        if (resetsAtUnix !== null && resetsAtUnix !== undefined) {
+          if (typeof resetsAtUnix !== 'number' || !Number.isFinite(resetsAtUnix) || resetsAtUnix <= 0) {
+            return invalidReading('Invalid reset timestamp', expectedBucketId);
+          }
+          resetsAtIso = new Date(resetsAtUnix * 1000).toISOString();
+        }
+        return {
+          valid: true,
+          remainingPct: 100 - usedPct,
+          resetsAtIso,
+          windowDurationMins: windowMins,
+          bucketId: expectedBucketId,
+        };
+      };
+
+      return {
+        poolId: 'codex',
+        provider: 'codex',
+        fetchedAtMs,
+        accountKey,
+        fiveHour: parseCodexWindow(
+          rl.primaryUsedPct,
+          rl.primaryWindowMins,
+          rl.primaryResetsAtUnix,
+          rl.primaryValid,
+          'codex-primary'
+        ),
+        weekly: parseCodexWindow(
+          rl.secondaryUsedPct,
+          rl.secondaryWindowMins,
+          rl.secondaryResetsAtUnix,
+          rl.secondaryValid,
+          'codex-secondary'
+        ),
+      };
+    }
+
+    const groups = await withBounds(this.providers.readAntigravityUsage());
+    const fetchedAtMs = this.now();
+    if (!Array.isArray(groups)) return null;
+
+    const group =
+      poolId === 'antigravity_claude'
+        ? groups.find((g) => /claude/i.test(g.name) || (Array.isArray(g.buckets) && g.buckets.some((b) => b.id.startsWith('3p-'))))
+        : groups.find((g) => /gemini/i.test(g.name) || (Array.isArray(g.buckets) && g.buckets.some((b) => b.id.startsWith('gemini-'))));
+
+    if (!group || !Array.isArray(group.buckets) || group.buckets.length === 0) {
+      return {
+        poolId,
+        provider: 'antigravity',
+        fetchedAtMs,
+        accountKey,
+        fiveHour: invalidReading('Usage group not reported by Antigravity'),
+        weekly: invalidReading('Usage group not reported by Antigravity'),
+      };
+    }
+
+    const parseAgyBucket = (windowType: '5h' | 'weekly', defaultMins: number): PoolWindowReading => {
+      const bucket = group.buckets.find((b) => b.window === windowType || b.id.endsWith(windowType));
+      if (!bucket) {
+        return invalidReading(`Missing ${windowType} bucket`);
+      }
+      if (
+        typeof bucket.remaining_fraction !== 'number' ||
+        !Number.isFinite(bucket.remaining_fraction) ||
+        bucket.remaining_fraction < 0 ||
+        bucket.remaining_fraction > 1
+      ) {
+        return invalidReading(`Invalid remaining_fraction for ${windowType}`, bucket.id || null);
+      }
+      let resetsAtIso: string | null = null;
+      if (bucket.reset_time !== undefined && bucket.reset_time !== null && String(bucket.reset_time).trim() !== '') {
+        const parsedMs = Date.parse(String(bucket.reset_time));
+        if (!Number.isFinite(parsedMs)) {
+          return invalidReading(`Invalid reset_time for ${windowType}`, bucket.id || null);
+        }
+        resetsAtIso = new Date(parsedMs).toISOString();
+      }
+      return {
+        valid: true,
+        remainingPct: bucket.remaining_fraction * 100,
+        resetsAtIso,
+        windowDurationMins: defaultMins,
+        bucketId: bucket.id || null,
+      };
+    };
+
+    return {
+      poolId,
+      provider: 'antigravity',
+      fetchedAtMs,
+      accountKey,
+      fiveHour: parseAgyBucket('5h', 300),
+      weekly: parseAgyBucket('weekly', 10080),
+    };
   }
 
   private reconcileBlocksWithSnapshot(

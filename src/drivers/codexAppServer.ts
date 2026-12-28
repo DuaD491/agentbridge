@@ -299,29 +299,56 @@ export class CodexAppServerClient extends EventEmitter {
     primaryUsedPct: number;
     primaryWindowMins: number;
     primaryResetsAtUnix: number | null;
+    primaryValid: boolean;
     secondaryUsedPct: number;
     secondaryWindowMins: number;
     secondaryResetsAtUnix: number | null;
+    secondaryValid: boolean;
   }> {
     await this.ensureStarted();
     const res = await this.sendRequest<any>('account/rateLimits/read', undefined, 15000);
     const rl = res?.rateLimits ?? res?.rateLimitsByLimitId?.codex ?? {};
+    const primaryRawUsed = rl?.primary?.usedPercent;
+    const primaryRawMins = rl?.primary?.windowDurationMins;
+    const primaryRawReset = rl?.primary?.resetsAt;
+    const primaryValid =
+      typeof primaryRawUsed === 'number' &&
+      Number.isFinite(primaryRawUsed) &&
+      primaryRawUsed >= 0 &&
+      primaryRawUsed <= 100 &&
+      typeof primaryRawMins === 'number' &&
+      Number.isFinite(primaryRawMins) &&
+      primaryRawMins > 0 &&
+      (primaryRawReset === null ||
+        primaryRawReset === undefined ||
+        (typeof primaryRawReset === 'number' && Number.isFinite(primaryRawReset) && primaryRawReset > 0));
+
+    const secondaryRawUsed = rl?.secondary?.usedPercent;
+    const secondaryRawMins = rl?.secondary?.windowDurationMins;
+    const secondaryRawReset = rl?.secondary?.resetsAt;
+    const secondaryValid =
+      typeof secondaryRawUsed === 'number' &&
+      Number.isFinite(secondaryRawUsed) &&
+      secondaryRawUsed >= 0 &&
+      secondaryRawUsed <= 100 &&
+      typeof secondaryRawMins === 'number' &&
+      Number.isFinite(secondaryRawMins) &&
+      secondaryRawMins > 0 &&
+      (secondaryRawReset === null ||
+        secondaryRawReset === undefined ||
+        (typeof secondaryRawReset === 'number' && Number.isFinite(secondaryRawReset) && secondaryRawReset > 0));
+
     return {
       ordinaryUsageAllowed: res?.ordinaryUsageAllowed !== false,
       planType: rl?.planType ?? null,
-      primaryUsedPct: typeof rl?.primary?.usedPercent === 'number' ? rl.primary.usedPercent : 0,
-      primaryWindowMins:
-        typeof rl?.primary?.windowDurationMins === 'number' ? rl.primary.windowDurationMins : 300,
-      primaryResetsAtUnix:
-        typeof rl?.primary?.resetsAt === 'number' ? rl.primary.resetsAt : null,
-      secondaryUsedPct:
-        typeof rl?.secondary?.usedPercent === 'number' ? rl.secondary.usedPercent : 0,
-      secondaryWindowMins:
-        typeof rl?.secondary?.windowDurationMins === 'number'
-          ? rl.secondary.windowDurationMins
-          : 10080,
-      secondaryResetsAtUnix:
-        typeof rl?.secondary?.resetsAt === 'number' ? rl.secondary.resetsAt : null,
+      primaryUsedPct: typeof primaryRawUsed === 'number' ? primaryRawUsed : 0,
+      primaryWindowMins: typeof primaryRawMins === 'number' ? primaryRawMins : 300,
+      primaryResetsAtUnix: typeof primaryRawReset === 'number' ? primaryRawReset : null,
+      primaryValid,
+      secondaryUsedPct: typeof secondaryRawUsed === 'number' ? secondaryRawUsed : 0,
+      secondaryWindowMins: typeof secondaryRawMins === 'number' ? secondaryRawMins : 10080,
+      secondaryResetsAtUnix: typeof secondaryRawReset === 'number' ? secondaryRawReset : null,
+      secondaryValid,
     };
   }
 

@@ -39,13 +39,17 @@ import type {
   ReviewerStrategy,
   SolVerdictOutput,
   TaskRecord,
+  UsageJournalRecord,
   UsagePolicyThresholds,
+  UsageTurnOutcome,
+  UsageTurnRole,
 } from '../types.js';
 import {
   ActiveUsageManager,
   computeQuotaBackoffMs,
   DEFAULT_REVIEWER_PRIORITY_ORDER,
   DEFAULT_USAGE_THRESHOLDS,
+  detectModelEffortTier,
   formatReviewerEffortLabel,
   getReviewerEffortTelemetryValue,
   getReviewerPoolId,
@@ -186,6 +190,8 @@ export interface GitSnapshotHooks {
 }
 
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
+const USAGE_MEASUREMENT_TIMEOUT_MS = 4_000;
+
 const REVIEWER_FOLLOWUP_MODE_INSTRUCTIONS = [
   '[AgentBridge Follow-Up Mode — Read-Only Q&A]',
   'This turn is a read-only follow-up question about the prior review, NOT a new verification pass.',
@@ -1067,6 +1073,149 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     }
   }
 
+  /**
+   * Wraps a dispatched model turn with best-effort, bounded cross-process quota measurement.
+   * Publishes a same-pool observation interval BEFORE the prerequisite before-call reading
+   * and finalizes AFTER the post-call reading. Never locks/serializes calls or breaks
+   * execution, quota recovery, or cancellation if metering or storage fails.
+   */
+  private async runMeasuredTurn<T>(params: {
+    runCtx: RunContext;
+    poolId: QuotaPoolId;
+    provider: 'codex' | 'antigravity';
+    role: UsageTurnRole;
+    stage: UsageJournalRecord['stage'];
+    modelId: string;
+    modelLabel?: string | null;
+    effort?: string | null;
+    reviewerFamily?: ReviewerFamily | null;
+    isThrottlePlanner?: boolean;
+    usedFallback?: boolean;
+    classifyResult?: (value: T) => Exclude<UsageTurnOutcome, 'incomplete'>;
+    execute: () => Promise<T>;
+  }): Promise<T> {
+    const journal =
+      typeof this.telemetry?.getUsageJournal === 'function'
+        ? this.telemetry.getUsageJournal()
+        : null;
+    const usageManager = this.usageManager;
+    if (!journal || !usageManager) {
+      return params.execute();
+    }
+
+    let record: UsageJournalRecord | null = null;
+    try {
+      record = journal.beginTurn({
+        poolId: params.poolId,
+        provider: params.provider,
+        role: params.role,
+        stage: params.stage,
+        modelId: params.modelId,
+        modelLabel: params.modelLabel ?? null,
+        effort: params.effort ?? null,
+        reviewerFamily: params.reviewerFamily ?? null,
+        isThrottlePlanner: params.isThrottlePlanner,
+        usedFallback: params.usedFallback,
+        startedAtMs: this.now(),
+      });
+    } catch {
+      record = null;
+    }
+
+    // If overlap coordination is unavailable, skip attribution and run the turn unimpeded.
+    if (!record) {
+      return params.execute();
+    }
+
+    let beforeSnapshot = null;
+    if (!params.runCtx.signal.aborted) {
+      try {
+        beforeSnapshot = await usageManager.readFreshPoolMeasurement(params.poolId, {
+          timeoutMs: USAGE_MEASUREMENT_TIMEOUT_MS,
+          signal: params.runCtx.signal,
+        });
+      } catch {
+        beforeSnapshot = null;
+      }
+    }
+
+    if (params.runCtx.signal.aborted || !this.isRunActive(params.runCtx)) {
+      try {
+        journal.finalizeTurn(record, {
+          outcome: 'cancelled',
+          endedAtMs: this.now(),
+          providerCallStartedAtMs: null,
+          providerCallEndedAtMs: null,
+          beforeSnapshot,
+          afterSnapshot: null,
+        });
+      } catch {
+        // best-effort
+      }
+      throw new Error('Turn cancelled by user');
+    }
+
+    const providerCallStartedAtMs = this.now();
+    try {
+      const value = await params.execute();
+      const providerCallEndedAtMs = this.now();
+      const abortedOrInactive = params.runCtx.signal.aborted || !this.isRunActive(params.runCtx);
+      const outcome: Exclude<UsageTurnOutcome, 'incomplete'> = abortedOrInactive
+        ? 'cancelled'
+        : params.classifyResult
+          ? params.classifyResult(value)
+          : 'success';
+
+      let afterSnapshot = null;
+      if (outcome === 'success' && !params.runCtx.signal.aborted && this.isRunActive(params.runCtx)) {
+        try {
+          afterSnapshot = await usageManager.readFreshPoolMeasurement(params.poolId, {
+            timeoutMs: USAGE_MEASUREMENT_TIMEOUT_MS,
+            signal: params.runCtx.signal,
+          });
+        } catch {
+          afterSnapshot = null;
+        }
+      }
+
+      const finalOutcome: Exclude<UsageTurnOutcome, 'incomplete'> =
+        params.runCtx.signal.aborted ? 'cancelled' : outcome;
+      try {
+        journal.finalizeTurn(record, {
+          outcome: finalOutcome,
+          endedAtMs: this.now(),
+          providerCallStartedAtMs,
+          providerCallEndedAtMs,
+          beforeSnapshot,
+          afterSnapshot,
+        });
+      } catch {
+        // best-effort
+      }
+      return value;
+    } catch (err) {
+      const providerCallEndedAtMs = this.now();
+      const outcome: Exclude<UsageTurnOutcome, 'incomplete'> =
+        isCancellationError(err) || params.runCtx.signal.aborted || !this.isRunActive(params.runCtx)
+          ? 'cancelled'
+          : isQuotaExhaustedError(err)
+            ? 'quota_rejected'
+            : 'provider_error';
+      try {
+        journal.finalizeTurn(record, {
+          outcome,
+          endedAtMs: this.now(),
+          providerCallStartedAtMs,
+          providerCallEndedAtMs,
+          beforeSnapshot,
+          afterSnapshot: null,
+        });
+      } catch {
+        // best-effort
+      }
+      throw err;
+    }
+  }
 
   private getStagePools(
     stage: QuotaWaitStage,
@@ -1593,33 +1742,59 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           'astra_planning',
           `Astra (${planDecision.modelId} • ${planDecision.effort}${reserveTag}) is analyzing your request...`
         );
-        const { threadId, recoveredRecap } = await this.ensureAstraThread(
-          params.workspacePath,
-          planDecision.modelId,
-          params.runCtx
-        );
-        if (!this.isRunActive(params.runCtx)) return null;
-        await this.telemetry.incrementSessionCounter(params.runCtx.sessionId, 'codex_astra_turns');
-        if (!this.isRunActive(params.runCtx)) return null;
-
-        const text =
-          recoveredRecap && params.stage === 'astra_planning'
-            ? `${recoveredRecap}\n\n${params.composedInput}`
-            : params.composedInput;
-
-        const turnRes = await this.codex.runTurn<AstraTurnOutput>({
-          threadId,
-          text,
-          model: planDecision.modelId,
+        const codexRole: UsageTurnRole =
+          params.stage === 'astra_escalation'
+            ? planDecision.usedAlternateModel
+              ? 'astra_escalation_throttle'
+              : 'astra_escalation'
+            : planDecision.usedAlternateModel
+              ? 'astra_throttle'
+              : 'astra_planning';
+        const turnRes = await this.runMeasuredTurn({
+          runCtx: params.runCtx,
+          poolId: 'codex',
+          provider: 'codex',
+          role: codexRole,
+          stage: params.stage,
+          modelId: planDecision.modelId,
+          modelLabel: planDecision.displayLabel,
           effort: planDecision.effort,
-          cwd: params.workspacePath,
-          outputSchema: ASTRA_TURN_JSON_SCHEMA as unknown as Record<string, unknown>,
-          onProgress: (msg) => {
-            if (this.isRunActive(params.runCtx)) {
-              this.setActivity(`Astra (${planDecision.modelId} • ${planDecision.effort}): ${msg}`);
+          isThrottlePlanner: planDecision.usedAlternateModel,
+          usedFallback: false,
+          execute: async () => {
+            const { threadId, recoveredRecap } = await this.ensureAstraThread(
+              params.workspacePath,
+              planDecision.modelId,
+              params.runCtx
+            );
+            if (!this.isRunActive(params.runCtx)) {
+              throw new Error('Turn cancelled by user');
             }
+            await this.telemetry.incrementSessionCounter(params.runCtx.sessionId, 'codex_astra_turns');
+            if (!this.isRunActive(params.runCtx)) {
+              throw new Error('Turn cancelled by user');
+            }
+
+            const text =
+              recoveredRecap && params.stage === 'astra_planning'
+                ? `${recoveredRecap}\n\n${params.composedInput}`
+                : params.composedInput;
+
+            return this.codex.runTurn<AstraTurnOutput>({
+              threadId,
+              text,
+              model: planDecision.modelId,
+              effort: planDecision.effort,
+              cwd: params.workspacePath,
+              outputSchema: ASTRA_TURN_JSON_SCHEMA as unknown as Record<string, unknown>,
+              onProgress: (msg) => {
+                if (this.isRunActive(params.runCtx)) {
+                  this.setActivity(`Astra (${planDecision.modelId} • ${planDecision.effort}): ${msg}`);
+                }
+              },
+              signal: params.runCtx.signal,
+            });
           },
-          signal: params.runCtx.signal,
         });
         if (!this.isRunActive(params.runCtx)) return null;
         this.usageManager?.recordPoolSuccess('codex');
@@ -1683,16 +1858,33 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       );
 
       try {
-        const res = await this.helium.runReview<AstraTurnOutput>({
-          prompt: `${this.getPrompt('astra')}\n\n---\n\n${params.buildFallbackPrompt()}`,
-          cwd: params.workspacePath,
-          model: alt.modelId,
-          allowDocEdits: false, // STRICTLY read-only: never silently grant write privileges!
-          jsonSchema: ASTRA_TURN_JSON_SCHEMA as unknown as Record<string, unknown>,
-          onProgress: (msg) => {
-            if (this.isRunActive(params.runCtx)) this.setActivity(`Astra (${alt.displayName}): ${msg}`);
-          },
-          signal: params.runCtx.signal,
+        const fallbackRole: UsageTurnRole =
+          params.stage === 'astra_escalation'
+            ? 'astra_escalation_fallback'
+            : 'astra_planning_fallback';
+        const res = await this.runMeasuredTurn({
+          runCtx: params.runCtx,
+          poolId: alt.poolId,
+          provider: 'antigravity',
+          role: fallbackRole,
+          stage: params.stage,
+          modelId: alt.modelId,
+          modelLabel: alt.displayName,
+          effort: detectModelEffortTier({ id: alt.modelId, displayName: alt.displayName }),
+          usedFallback: true,
+          classifyResult: (r) => (isValidAstraTurnOutput(r.parsed) ? 'success' : 'provider_error'),
+          execute: () =>
+            this.helium.runReview!<AstraTurnOutput>({
+              prompt: `${this.getPrompt('astra')}\n\n---\n\n${params.buildFallbackPrompt()}`,
+              cwd: params.workspacePath,
+              model: alt.modelId,
+              allowDocEdits: false, // STRICTLY read-only: never silently grant write privileges!
+              jsonSchema: ASTRA_TURN_JSON_SCHEMA as unknown as Record<string, unknown>,
+              onProgress: (msg) => {
+                if (this.isRunActive(params.runCtx)) this.setActivity(`Astra (${alt.displayName}): ${msg}`);
+              },
+              signal: params.runCtx.signal,
+            }),
         });
         if (!this.isRunActive(params.runCtx)) return null;
 
@@ -2249,17 +2441,37 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
       let res: HeliumRunResult;
       try {
-        res = await this.helium.runHelium({
-          prompt: heliumPrompt,
-          cwd: task.workspacePath,
-          model: candidate.modelId,
-          // Do not resume a conversation bound to a different/exhausted pool/model
-          resumeConversationId: candidate.isFallback || hadQuotaFailure ? null : task.heliumConversationId,
-          skipPermissions: cfg.heliumSkipPermissions,
-          onProgress: (msg) => {
-            if (this.isRunActive(runCtx)) this.setActivity(msg);
-          },
-          signal: runCtx.signal,
+        res = await this.runMeasuredTurn({
+          runCtx,
+          poolId: candidate.poolId,
+          provider: 'antigravity',
+          role: candidate.isFallback ? 'helium_fallback' : 'helium_coding',
+          stage: 'helium_coding',
+          modelId: candidate.modelId,
+          modelLabel: candidate.displayName,
+          effort: detectModelEffortTier({ id: candidate.modelId, displayName: candidate.displayName }),
+          usedFallback: candidate.isFallback,
+          classifyResult: (r) =>
+            r.status === 'INTERRUPTED'
+              ? 'cancelled'
+              : r.status === 'FAILED'
+                ? r.quotaExhausted
+                  ? 'quota_rejected'
+                  : 'provider_error'
+                : 'success',
+          execute: () =>
+            this.helium.runHelium({
+              prompt: heliumPrompt,
+              cwd: task.workspacePath,
+              model: candidate.modelId,
+              // Do not resume a conversation bound to a different/exhausted pool/model
+              resumeConversationId: candidate.isFallback || hadQuotaFailure ? null : task.heliumConversationId,
+              skipPermissions: cfg.heliumSkipPermissions,
+              onProgress: (msg) => {
+                if (this.isRunActive(runCtx)) this.setActivity(msg);
+              },
+              signal: runCtx.signal,
+            }),
         });
       } catch (err) {
         if (!this.isRunActive(runCtx)) return;
@@ -2601,47 +2813,78 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         `Verifying with ${candidate.displayLabel} (effort: ${formatReviewerEffortLabel(candidate)})...`
       );
 
+      const isFallbackReview = attemptedFamilies.length > 1;
+      const candidateEffortTelemetry = getReviewerEffortTelemetryValue(candidate);
       try {
         if (candidate.provider === 'antigravity' && this.helium.runReview) {
           const fullAgyPrompt = `${reviewerPrompt}\n\n---\n\n${reviewPrompt}`;
-          const agyRes = await this.helium.runReview<SolVerdictOutput>({
-            prompt: fullAgyPrompt,
-            cwd: task.workspacePath,
-            model: candidate.modelId,
-            allowDocEdits: true,
-            skipPermissions: cfg.heliumSkipPermissions,
-            jsonSchema: SOL_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown>,
-            onProgress: (msg) => {
-              if (this.isRunActive(runCtx)) this.setActivity(`${candidate.displayLabel}: ${msg}`);
-            },
-            signal: runCtx.signal,
+          const agyRes = await this.runMeasuredTurn({
+            runCtx,
+            poolId,
+            provider: 'antigravity',
+            role: isFallbackReview ? 'review_fallback' : 'review',
+            stage: 'sol_reviewing',
+            modelId: candidate.modelId,
+            modelLabel: candidate.displayLabel,
+            effort: candidateEffortTelemetry,
+            reviewerFamily: candidate.family,
+            usedFallback: isFallbackReview,
+            execute: () =>
+              this.helium.runReview!<SolVerdictOutput>({
+                prompt: fullAgyPrompt,
+                cwd: task.workspacePath,
+                model: candidate.modelId,
+                allowDocEdits: true,
+                skipPermissions: cfg.heliumSkipPermissions,
+                jsonSchema: SOL_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown>,
+                onProgress: (msg) => {
+                  if (this.isRunActive(runCtx)) this.setActivity(`${candidate.displayLabel}: ${msg}`);
+                },
+                signal: runCtx.signal,
+              }),
           });
           if (!this.isRunActive(runCtx)) return;
           candidateAgyConvId = agyRes.conversationId;
           verdict = agyRes.parsed;
         } else {
-          const solThreadId = await this.codex.startThread({
-            model: candidate.modelId,
-            cwd: task.workspacePath,
-            ephemeral: true,
-            sandbox: 'workspace-write',
-            developerInstructions: reviewerPrompt,
-          });
-          if (!this.isRunActive(runCtx)) return;
-          candidateSolThreadId = solThreadId;
+          const solTurn = await this.runMeasuredTurn({
+            runCtx,
+            poolId,
+            provider: 'codex',
+            role: isFallbackReview ? 'review_fallback' : 'review',
+            stage: 'sol_reviewing',
+            modelId: candidate.modelId,
+            modelLabel: candidate.displayLabel,
+            effort: candidateEffortTelemetry,
+            reviewerFamily: candidate.family,
+            usedFallback: isFallbackReview,
+            execute: async () => {
+              const solThreadId = await this.codex.startThread({
+                model: candidate.modelId,
+                cwd: task.workspacePath,
+                ephemeral: true,
+                sandbox: 'workspace-write',
+                developerInstructions: reviewerPrompt,
+              });
+              if (!this.isRunActive(runCtx)) {
+                throw new Error('Turn cancelled by user');
+              }
+              candidateSolThreadId = solThreadId;
 
-          const solTurn = await this.codex.runTurn<SolVerdictOutput>({
-            threadId: solThreadId,
-            text: reviewPrompt,
-            model: candidate.modelId,
-            effort: candidate.effort,
-            cwd: task.workspacePath,
-            allowWorkspaceWrite: true,
-            outputSchema: SOL_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown>,
-            onProgress: (msg) => {
-              if (this.isRunActive(runCtx)) this.setActivity(`${candidate.displayLabel}: ${msg}`);
+              return this.codex.runTurn<SolVerdictOutput>({
+                threadId: solThreadId,
+                text: reviewPrompt,
+                model: candidate.modelId,
+                effort: candidate.effort,
+                cwd: task.workspacePath,
+                allowWorkspaceWrite: true,
+                outputSchema: SOL_VERDICT_JSON_SCHEMA as unknown as Record<string, unknown>,
+                onProgress: (msg) => {
+                  if (this.isRunActive(runCtx)) this.setActivity(`${candidate.displayLabel}: ${msg}`);
+                },
+                signal: runCtx.signal,
+              });
             },
-            signal: runCtx.signal,
           });
           if (!this.isRunActive(runCtx)) return;
           verdict = solTurn.parsed;
@@ -3003,6 +3246,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         `${chosen.displayLabel} is answering your follow-up...`
       );
 
+      const followupEffortTelemetry = getReviewerEffortTelemetryValue(chosen);
+      const isFallbackFollowup = !chosen.isSameReviewer && !chosen.effortChangedModel;
       try {
         const currentReviewerPrompt = this.getPrompt('reviewer');
         const currentPromptHash = PromptStore.hash(currentReviewerPrompt);
@@ -3017,16 +3262,29 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           const agyPrompt = canResume
             ? buildResumedQuestion(promptChanged ? currentReviewerPrompt : undefined)
             : `${currentReviewerPrompt}\n\n---\n\n${buildFallbackQuestion()}`;
-          const agyReply = await this.helium.runReview<string>({
-            prompt: agyPrompt,
-            cwd: task.workspacePath,
-            model: chosen.modelId,
-            allowDocEdits: false, // Strictly read-only follow-up!
-            resumeConversationId: canResume ? task.agyReviewConversationId : null,
-            onProgress: (msg) => {
-              if (this.isRunActive(runCtx)) this.setActivity(`${chosen!.displayLabel}: ${msg}`);
-            },
-            signal: runCtx.signal,
+          const agyReply = await this.runMeasuredTurn({
+            runCtx,
+            poolId,
+            provider: 'antigravity',
+            role: isFallbackFollowup ? 'sol_followup_fallback' : 'sol_followup',
+            stage: 'sol_followup',
+            modelId: chosen.modelId,
+            modelLabel: chosen.displayLabel,
+            effort: followupEffortTelemetry,
+            reviewerFamily: chosen.family,
+            usedFallback: isFallbackFollowup,
+            execute: () =>
+              this.helium.runReview!<string>({
+                prompt: agyPrompt,
+                cwd: task.workspacePath,
+                model: chosen.modelId,
+                allowDocEdits: false, // Strictly read-only follow-up!
+                resumeConversationId: canResume ? task.agyReviewConversationId : null,
+                onProgress: (msg) => {
+                  if (this.isRunActive(runCtx)) this.setActivity(`${chosen!.displayLabel}: ${msg}`);
+                },
+                signal: runCtx.signal,
+              }),
           });
           if (!this.isRunActive(runCtx)) return;
           if (chosen.isSameReviewer) {
@@ -3047,28 +3305,45 @@ export class AgentBridgeOrchestrator extends EventEmitter {
               : undefined;
           // Codex developerInstructions are fixed per thread, so start a fresh read-only thread if reviewer.md changed.
           const canResume = hasExistingThread && storedHash === currentPromptHash;
-          const solThreadId = canResume
-            ? task.solThreadId!
-            : await this.codex.startThread({
-                model: chosen.modelId,
-                cwd: task.workspacePath,
-                ephemeral: true,
-                sandbox: 'read-only',
-                developerInstructions: currentReviewerPrompt,
-              });
-          if (!this.isRunActive(runCtx)) return;
+          const { solThreadId, reply } = await this.runMeasuredTurn({
+            runCtx,
+            poolId,
+            provider: 'codex',
+            role: isFallbackFollowup ? 'sol_followup_fallback' : 'sol_followup',
+            stage: 'sol_followup',
+            modelId: chosen.modelId,
+            modelLabel: chosen.displayLabel,
+            effort: followupEffortTelemetry,
+            reviewerFamily: chosen.family,
+            usedFallback: isFallbackFollowup,
+            execute: async () => {
+              const threadId = canResume
+                ? task.solThreadId!
+                : await this.codex.startThread({
+                    model: chosen!.modelId,
+                    cwd: task.workspacePath,
+                    ephemeral: true,
+                    sandbox: 'read-only',
+                    developerInstructions: currentReviewerPrompt,
+                  });
+              if (!this.isRunActive(runCtx)) {
+                throw new Error('Turn cancelled by user');
+              }
 
-          const reply = await this.codex.runTurn<string>({
-            threadId: solThreadId,
-            text: canResume ? buildResumedQuestion() : buildFallbackQuestion(),
-            model: chosen.modelId,
-            effort: chosen.effort,
-            cwd: task.workspacePath,
-            allowWorkspaceWrite: false, // Strictly read-only follow-up!
-            onProgress: (msg) => {
-              if (this.isRunActive(runCtx)) this.setActivity(`${chosen!.displayLabel}: ${msg}`);
+              const turnReply = await this.codex.runTurn<string>({
+                threadId,
+                text: canResume ? buildResumedQuestion() : buildFallbackQuestion(),
+                model: chosen!.modelId,
+                effort: chosen!.effort,
+                cwd: task.workspacePath,
+                allowWorkspaceWrite: false, // Strictly read-only follow-up!
+                onProgress: (msg) => {
+                  if (this.isRunActive(runCtx)) this.setActivity(`${chosen!.displayLabel}: ${msg}`);
+                },
+                signal: runCtx.signal,
+              });
+              return { solThreadId: threadId, reply: turnReply };
             },
-            signal: runCtx.signal,
           });
           if (!this.isRunActive(runCtx)) return;
           if (chosen.isSameReviewer) {
@@ -3081,7 +3356,6 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         this.usageManager?.recordPoolSuccess(poolId);
 
         const followupEffortLabel = formatReviewerEffortLabel(chosen);
-        const followupEffortTelemetry = getReviewerEffortTelemetryValue(chosen);
 
         await this.telemetry.recordAgentTurn({
           sessionId: runCtx.sessionId,
@@ -3090,7 +3364,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           provider: chosen.provider,
           modelId: chosen.modelId,
           effort: followupEffortTelemetry,
-          usedFallback: !chosen.isSameReviewer && !chosen.effortChangedModel,
+          usedFallback: isFallbackFollowup,
           outcome: 'answered',
         });
         if (!this.isRunActive(runCtx)) return;

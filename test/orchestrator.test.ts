@@ -1842,3 +1842,227 @@ test('Shared reviewer prompt is used by Sol reviews and read-only follow-up Q&A 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Orchestrator records actual model, role, and effort for throttle planner, Helium fallback, reviewer, and survives journal failure', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-usage-labels-'));
+  const store = new TelemetryStore(tmpDir);
+  let clockMs = Date.parse('2026-12-23T11:00:00.000Z');
+  const now = () => {
+    clockMs += 100;
+    return clockMs;
+  };
+  let codex5hUsed = 80; // 20% remaining -> triggers throttle planner (gpt-6.2-sol high)
+  let claude5hRem = 0.8;
+  let gemini5hRem = 0.7;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: codex5hUsed,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: Math.floor((clockMs + 3 * 3600_000) / 1000),
+        primaryValid: true,
+        secondaryUsedPct: 30,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: Math.floor((clockMs + 5 * 86_400_000) / 1000),
+        secondaryValid: true,
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '5h', window: '5h', remaining_fraction: gemini5hRem, reset_time: new Date(clockMs + 4 * 3600_000).toISOString() },
+            { id: 'gemini-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.75, reset_time: new Date(clockMs + 6 * 86_400_000).toISOString() },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '5h', window: '5h', remaining_fraction: claude5hRem, reset_time: new Date(clockMs + 4 * 3600_000).toISOString() },
+            { id: '3p-weekly', name: 'wk', window: 'weekly', remaining_fraction: 0.8, reset_time: new Date(clockMs + 6 * 86_400_000).toISOString() },
+          ],
+        },
+      ],
+    },
+    { now }
+  );
+
+  const codexModels: DiscoveredModel[] = [
+    { id: 'gpt-6.3-astra', displayName: 'Astra', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6.2-sol', displayName: 'Sol', provider: 'codex', efforts: ['low', 'medium', 'high'] },
+  ];
+  const heliumModels: DiscoveredModel[] = [
+    { id: 'gemini-helium-high', displayName: 'Gemini Helium (High)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-high', displayName: 'Claude Sonnet 5.5 (High)', provider: 'antigravity' },
+    { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 (Medium)', provider: 'antigravity' },
+  ];
+
+  const mockCodex: ICodexDriver = {
+    listModels: async () => codexModels,
+    startThread: async () => 't-throttle',
+    runTurn: async () => {
+      codex5hUsed += 2; // 2 pp consumed
+      return {
+        turnId: 'turn-1',
+        rawText: '{}',
+        durationMs: 100,
+        parsed: {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating.',
+          delegation: {
+            task_title: 'Test actual model labeling',
+            review_needed: true,
+            review_reason: 'Verify labeling',
+            helium_instructions: {
+              objective: 'Do work',
+              target_files: ['src/a.ts'],
+              invariants_to_preserve: [],
+              verification_commands: [],
+            },
+            sol_verification: {
+              effort: 'medium',
+              must_verify: ['done'],
+              summary_instructions: 'summarize',
+            },
+          },
+        } as unknown as any,
+      };
+    },
+    dispose: () => {},
+  };
+
+  let heliumAttempt = 0;
+  const mockHelium: IHeliumDriver = {
+    listModels: async () => heliumModels,
+    runHelium: async (opts) => {
+      heliumAttempt += 1;
+      if (heliumAttempt === 1) {
+        return {
+          conversationId: 'h-1',
+          status: 'FAILED',
+          responseText: '',
+          durationSeconds: 1,
+          stepsSummary: [],
+          quotaExhausted: {
+            poolId: 'antigravity_gemini',
+            provider: 'antigravity',
+            reason: 'Gemini quota reached',
+            resetsAtIso: null,
+            retryAfterMs: 60_000,
+          },
+        };
+      }
+      assert.equal(opts.model, 'claude-sonnet-5-5-high');
+      claude5hRem = 0.76; // 4 pp consumed on claude pool by fallback coding
+      return {
+        conversationId: 'h-2',
+        status: 'SUCCESS',
+        responseText: 'Implemented via fallback.',
+        durationSeconds: 2,
+        stepsSummary: [],
+      };
+    },
+    runReview: async () => {
+      claude5hRem = 0.73; // 3 pp consumed by sonnet reviewer
+      return {
+        conversationId: 'r-1',
+        rawText: '{}',
+        durationSeconds: 1,
+        totalTokens: 100,
+        parsed: {
+          approved: true,
+          max_gravity: 'none',
+          final_user_response: 'Approved.',
+          docs_updated: [],
+          optional_low_notes: [],
+          rejection_headline: null,
+          issues: [],
+        } as unknown as any,
+      };
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    usageManager,
+    now,
+    getDiscoveredModels: () => ({ codexModels, heliumModels }),
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      astraThrottleMode: 'alternate_model',
+      astraThrottleModel: 'gpt-6.2-sol',
+      astraThrottleEffort: 'high',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      reviewerEffort: 'medium',
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+      heliumSkipPermissions: true,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/a.ts'], statusShort: 'M src/a.ts', diffText: '+a', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  try {
+    await orch.handleUserPrompt('Implement feature with fallback', tmpDir);
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+
+    const summary = await store.getSummary();
+    const groups = summary.modelQuotaUsage?.groups ?? [];
+    // 1. Throttle planner (gpt-6.2-sol, high, codex)
+    const throttleGroup = groups.find((g) => g.role === 'astra_throttle');
+    assert.ok(throttleGroup);
+    assert.equal(throttleGroup.modelId, 'gpt-6.2-sol');
+    assert.equal(throttleGroup.effort, 'high');
+    assert.equal(throttleGroup.poolId, 'codex');
+    assert.equal(throttleGroup.isThrottlePlanner, true);
+    assert.equal(throttleGroup.fiveHour.sampleCount, 1);
+    assert.equal(throttleGroup.fiveHour.meanDeltaPct, 2);
+
+    // 2. Primary Helium rejected by quota (kept separate from successful means)
+    const heliumReject = groups.find((g) => g.role === 'helium_coding');
+    assert.ok(heliumReject);
+    assert.equal(heliumReject.modelId, 'gemini-helium-high');
+    assert.equal(heliumReject.quotaRejectedTurns, 1);
+    assert.equal(heliumReject.successTurns, 0);
+    assert.equal(heliumReject.fiveHour.meanDeltaPct, null);
+
+    // 3. Fallback Helium coding (actual fallback model claude-sonnet-5-5-high, high, antigravity_claude)
+    const heliumFallback = groups.find((g) => g.role === 'helium_fallback');
+    assert.ok(heliumFallback);
+    assert.equal(heliumFallback.modelId, 'claude-sonnet-5-5-high');
+    assert.equal(heliumFallback.effort, 'high');
+    assert.equal(heliumFallback.poolId, 'antigravity_claude');
+    assert.equal(heliumFallback.usedFallback, true);
+    assert.equal(heliumFallback.fiveHour.sampleCount, 1);
+    assert.ok(Math.abs((heliumFallback.fiveHour.meanDeltaPct ?? 0) - 4) < 0.05);
+
+    // 4. Reviewer (claude-sonnet-5-5-medium, medium, antigravity_claude)
+    const reviewerGroup = groups.find((g) => g.role === 'review');
+    assert.ok(reviewerGroup);
+    assert.equal(reviewerGroup.modelId, 'claude-sonnet-5-5-medium');
+    assert.equal(reviewerGroup.effort, 'medium');
+    assert.equal(reviewerGroup.poolId, 'antigravity_claude');
+    assert.equal(reviewerGroup.fiveHour.sampleCount, 1);
+    assert.ok(Math.abs((reviewerGroup.fiveHour.meanDeltaPct ?? 0) - 3) < 0.05);
+
+    // 5. Journal failure does NOT alter orchestration
+    const journal = store.getUsageJournal();
+    journal.beginTurn = () => {
+      throw new Error('simulated disk failure');
+    };
+    await orch.handleUserPrompt('Run with failing journal', tmpDir);
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

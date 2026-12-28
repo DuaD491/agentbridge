@@ -2455,3 +2455,161 @@ test('Prompts tab UI & sidebar payload expose only Astra, Helium, and shared Rev
   assert.match(promptListHtml, /data-role="reviewer"/);
   assert.doesNotMatch(promptListHtml, /data-role="(?:sol|sonnet|neon)"/);
 });
+
+test('Logs & Stats renders Estimated Quota per Turn with no-data state, scope disclosure, overlap counts, and separate non-success outcomes', () => {
+  const { html, byId, sendMessage } = createWebviewHarness();
+  assert.match(html, /Estimated Quota per Turn/);
+  assert.match(html, /Shared-pool estimates/);
+  assert.match(html, /no inferred backfill/i);
+  assert.match(html, /Separate hosts, other VS Code profiles, older builds, and external CLI activity/i);
+
+  const sendTelemetry = (summary: any) => {
+    sendMessage({ type: 'telemetry', summary });
+  };
+
+  const baseSummary = {
+    solCatchRatePct: 0,
+    codexReviewsOffloadedCount: 0,
+    firstPassApprovalRatePct: 0,
+    overrideFalsePositivePct: 0,
+    completedWithoutReview: 0,
+    skippedBySetting: 0,
+    skippedByAstra: 0,
+    gravityCounts: { critical: 0, high: 0, medium: 0, low: 0 },
+    recentCaughtIssues: [],
+    recentSuccessfulPrompts: [],
+  };
+
+  // No-data state
+  sendTelemetry({
+    ...baseSummary,
+    modelQuotaUsage: {
+      available: true,
+      unavailableReason: null,
+      totalRecords: 0,
+      activeInFlightCount: 0,
+      incompleteRecordCount: 0,
+      corruptRecordCount: 0,
+      excludedOverlapTotal: 0,
+      hasUnknownAccountScope: false,
+      groups: [],
+    },
+  });
+  const emptyHtml = byId.get('modelQuotaUsageContainer')!.innerHTML;
+  assert.match(emptyHtml, /No quota turn measurements recorded yet/);
+
+  // Unavailable coordination warning + populated groups with escaping
+  sendTelemetry({
+    ...baseSummary,
+    modelQuotaUsage: {
+      available: false,
+      unavailableReason: 'EACCES <dir>',
+      totalRecords: 5,
+      activeInFlightCount: 1,
+      incompleteRecordCount: 1,
+      corruptRecordCount: 0,
+      excludedOverlapTotal: 2,
+      hasUnknownAccountScope: true,
+      groups: [
+        {
+          key: 'k1',
+          role: 'helium_fallback',
+          roleLabel: 'Helium Fallback',
+          poolId: 'antigravity_claude',
+          provider: 'antigravity',
+          modelId: 'claude-sonnet-5-5-high',
+          modelLabel: 'Claude Sonnet 5.5 (High)',
+          effort: 'high',
+          reviewerFamily: null,
+          isThrottlePlanner: false,
+          usedFallback: true,
+          accountScope: 'conservative_shared',
+          totalAttempts: 4,
+          successTurns: 2,
+          inFlightTurns: 1,
+          incompleteTurns: 0,
+          providerErrorTurns: 1,
+          quotaRejectedTurns: 0,
+          cancelledTurns: 0,
+          overlapExcludedTurns: 1,
+          fiveHour: {
+            meanDeltaPct: 3.5,
+            sampleCount: 1,
+            zeroDeltaCount: 0,
+            excludedOverlap: 1,
+            excludedUnknown: 0,
+            excludedResetOrMismatch: 0,
+            excludedIncreasing: 0,
+          },
+          weekly: {
+            meanDeltaPct: 0,
+            sampleCount: 1,
+            zeroDeltaCount: 1,
+            excludedOverlap: 1,
+            excludedUnknown: 0,
+            excludedResetOrMismatch: 1,
+            excludedIncreasing: 0,
+          },
+        },
+        {
+          key: 'k2',
+          role: 'astra_throttle',
+          roleLabel: 'Throttle Planner',
+          poolId: 'codex',
+          provider: 'codex',
+          modelId: 'gpt-6.2-sol<script>',
+          modelLabel: null,
+          effort: 'high',
+          reviewerFamily: null,
+          isThrottlePlanner: true,
+          usedFallback: false,
+          accountScope: 'conservative_shared',
+          totalAttempts: 1,
+          successTurns: 0,
+          inFlightTurns: 0,
+          incompleteTurns: 0,
+          providerErrorTurns: 0,
+          quotaRejectedTurns: 1,
+          cancelledTurns: 0,
+          overlapExcludedTurns: 0,
+          fiveHour: {
+            meanDeltaPct: null,
+            sampleCount: 0,
+            zeroDeltaCount: 0,
+            excludedOverlap: 0,
+            excludedUnknown: 0,
+            excludedResetOrMismatch: 0,
+            excludedIncreasing: 0,
+          },
+          weekly: {
+            meanDeltaPct: null,
+            sampleCount: 0,
+            zeroDeltaCount: 0,
+            excludedOverlap: 0,
+            excludedUnknown: 0,
+            excludedResetOrMismatch: 0,
+            excludedIncreasing: 0,
+          },
+        },
+      ],
+    },
+  });
+
+  const populatedHtml = byId.get('modelQuotaUsageContainer')!.innerHTML;
+  assert.match(populatedHtml, /Overlap coordination unavailable/);
+  assert.match(populatedHtml, /EACCES &lt;dir&gt;/);
+  assert.match(populatedHtml, /Account scope: conservative shared/);
+  assert.match(populatedHtml, /claude-sonnet-5-5-high/);
+  assert.match(populatedHtml, /Helium Fallback/);
+  assert.match(populatedHtml, /3\.50 pp/);
+  assert.match(populatedHtml, /0\.00 pp/);
+  assert.match(populatedHtml, /1 zero/);
+  assert.match(populatedHtml, /Excluded overlaps: 1/);
+  assert.match(populatedHtml, /Errors: 1/);
+  assert.match(populatedHtml, /Quota rejects: 1/);
+  assert.match(populatedHtml, /In flight: 1/);
+  assert.match(populatedHtml, /No valid data/);
+  assert.match(populatedHtml, /Throttle Planner/);
+  assert.match(populatedHtml, /gpt-6\.2-sol&lt;script&gt;/);
+  assert.doesNotMatch(populatedHtml, /<script>/);
+});

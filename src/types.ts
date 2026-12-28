@@ -483,6 +483,122 @@ export interface RoutingDecisionLogRecord {
   geminiWeeklyPct: number;
 }
 
+export type UsageTurnRole =
+  | 'astra_planning'
+  | 'astra_throttle'
+  | 'astra_planning_fallback'
+  | 'astra_escalation'
+  | 'astra_escalation_throttle'
+  | 'astra_escalation_fallback'
+  | 'helium_coding'
+  | 'helium_fallback'
+  | 'review'
+  | 'review_fallback'
+  | 'sol_followup'
+  | 'sol_followup_fallback';
+
+export type UsageTurnOutcome =
+  | 'success'
+  | 'provider_error'
+  | 'quota_rejected'
+  | 'cancelled'
+  | 'incomplete';
+
+export interface PoolWindowReading {
+  valid: boolean;
+  remainingPct: number | null;
+  resetsAtIso: string | null;
+  windowDurationMins: number | null;
+  bucketId: string | null;
+  error?: string;
+}
+
+export interface PoolMeasurementSnapshot {
+  poolId: QuotaPoolId;
+  provider: 'codex' | 'antigravity';
+  fetchedAtMs: number;
+  fiveHour: PoolWindowReading;
+  weekly: PoolWindowReading;
+  accountKey: string | null;
+}
+
+export interface UsageJournalRecord {
+  version: 1;
+  id: string;
+  pid: number;
+  collectorId: string;
+  poolId: QuotaPoolId;
+  accountKey: string | null;
+  provider: 'codex' | 'antigravity';
+  role: UsageTurnRole;
+  stage: 'astra_planning' | 'astra_escalation' | 'helium_coding' | 'sol_reviewing' | 'sol_followup';
+  modelId: string;
+  modelLabel: string | null;
+  effort: string | null;
+  reviewerFamily: ReviewerFamily | null;
+  isThrottlePlanner: boolean;
+  usedFallback: boolean;
+  status: 'in_flight' | 'completed';
+  outcome: UsageTurnOutcome | null;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  providerCallStartedAtMs: number | null;
+  providerCallEndedAtMs: number | null;
+  beforeSnapshot: PoolMeasurementSnapshot | null;
+  afterSnapshot: PoolMeasurementSnapshot | null;
+}
+
+export interface ModelWindowUsageStats {
+  meanDeltaPct: number | null;
+  sampleCount: number;
+  zeroDeltaCount: number;
+  excludedOverlap: number;
+  excludedUnknown: number;
+  excludedResetOrMismatch: number;
+  excludedIncreasing: number;
+}
+
+export interface ModelQuotaUsageGroup {
+  key: string;
+  role: UsageTurnRole;
+  roleLabel: string;
+  poolId: QuotaPoolId;
+  provider: 'codex' | 'antigravity';
+  modelId: string;
+  modelLabel: string | null;
+  effort: string | null;
+  reviewerFamily: ReviewerFamily | null;
+  isThrottlePlanner: boolean;
+  usedFallback: boolean;
+  accountScope: 'known' | 'conservative_shared';
+  totalAttempts: number;
+  successTurns: number;
+  inFlightTurns: number;
+  incompleteTurns: number;
+  providerErrorTurns: number;
+  quotaRejectedTurns: number;
+  cancelledTurns: number;
+  overlapExcludedTurns: number;
+  fiveHour: ModelWindowUsageStats;
+  weekly: ModelWindowUsageStats;
+}
+
+export interface ModelQuotaUsageSummary {
+  available: boolean;
+  unavailableReason: string | null;
+  journalPath: string;
+  totalRecords: number;
+  activeInFlightCount: number;
+  incompleteRecordCount: number;
+  corruptRecordCount: number;
+  excludedOverlapTotal: number;
+  hasUnknownAccountScope: boolean;
+  retentionMaxRecords: number;
+  retentionMaxAgeDays: number;
+  staleInFlightMinutes: number;
+  groups: ModelQuotaUsageGroup[];
+}
+
 export interface TelemetrySummary {
   totalTasks: number;
   approvedFirstPass: number;
@@ -543,4 +659,5 @@ export interface TelemetrySummary {
     whyItMatters: string;
     userOverrode: boolean;
   }>;
+  modelQuotaUsage?: ModelQuotaUsageSummary;
 }

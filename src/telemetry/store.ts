@@ -17,6 +17,7 @@ import type {
   SolVerdictOutput,
   TelemetrySummary,
 } from '../types.js';
+import { UsageJournal, type UsageJournalOptions } from './usageJournal.js';
 
 export type FinalTaskStatus =
   | 'in_progress'
@@ -45,13 +46,19 @@ export class TelemetryStore {
   private storageDir: string;
   private dbPath: string;
   private jsonlPath: string;
+  private usageJournal: UsageJournal;
   private db: Database | null = null;
   private initPromise: Promise<void> | null = null;
 
-  constructor(storageDir: string) {
+  constructor(storageDir: string, options?: { usageJournal?: UsageJournalOptions }) {
     this.storageDir = storageDir;
     this.dbPath = path.join(storageDir, 'agentbridge.sqlite');
     this.jsonlPath = path.join(storageDir, 'logs', 'audit.jsonl');
+    this.usageJournal = new UsageJournal(storageDir, options?.usageJournal);
+  }
+
+  public getUsageJournal(): UsageJournal {
+    return this.usageJournal;
   }
 
   public async ensureInitialized(): Promise<void> {
@@ -924,6 +931,7 @@ export class TelemetryStore {
       recentRoutingDecisions,
       recentSuccessfulPrompts,
       recentCaughtIssues,
+      modelQuotaUsage: this.usageJournal.getSummary(),
     };
   }
 
@@ -985,6 +993,11 @@ export class TelemetryStore {
       solIssues: this.queryAll(`SELECT * FROM sol_issues ORDER BY created_at DESC`),
       agentTurns: this.queryAll(`SELECT * FROM agent_turns ORDER BY created_at DESC`),
       successfulPrompts: this.queryAll(`SELECT * FROM successful_prompts ORDER BY created_at DESC`),
+      modelQuotaUsage: {
+        metadataOnly: true,
+        summary: this.usageJournal.getSummary(),
+        recentRecords: this.usageJournal.getMetadataRecords(500),
+      },
     };
   }
 
