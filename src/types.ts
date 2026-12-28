@@ -109,7 +109,23 @@ export interface DiscoveredModel {
   provider: 'codex' | 'antigravity';
   description?: string;
   efforts?: string[];
+  inputModalities?: Array<'text' | 'image' | 'audio'>;
   isDefault?: boolean;
+}
+
+export type AllowedImageMimeType = 'image/jpeg' | 'image/png';
+
+export interface ImageAttachmentMetadata {
+  id: string;
+  name: string;
+  mimeType: AllowedImageMimeType;
+  byteLength: number;
+  width: number;
+  height: number;
+}
+
+export interface TransientImageAttachment extends ImageAttachmentMetadata {
+  base64Data: string;
 }
 
 export interface GitWorkspaceDelta {
@@ -158,6 +174,7 @@ export interface QuotaWaitState {
   sessionId: string;
   workspacePath: string;
   taskId: string | null;
+  attachmentCount?: number;
 }
 
 export interface HeliumRunResult {
@@ -272,6 +289,7 @@ export interface ChatTimelineEntry {
   reviewSkipped?: boolean;
   reviewSkipSource?: ReviewSkipSource;
   reviewSkipReason?: string;
+  attachments?: ImageAttachmentMetadata[];
 }
 
 export type InterventionTarget = 'helium' | 'astra' | 'sol' | 'override';

@@ -135,7 +135,7 @@ class FakeElement {
     this.listeners.set(type, list);
   }
 
-  dispatchEvent(event: { type: string; target?: any }): void {
+  dispatchEvent(event: { type: string; target?: any; [key: string]: any }): void {
     const list = this.listeners.get(event.type) ?? [];
     for (const cb of list) {
       cb({ target: event.target ?? this, ...event });
@@ -360,6 +360,19 @@ function createWebviewHarness() {
     },
     clearTimeout: (id: number) => {
       timers.delete(id);
+    },
+    Uint8Array,
+    atob: (b64: string) => Buffer.from(b64, 'base64').toString('binary'),
+    FileReader: (globalThis as any).__TestFileReader || class FakeFileReader {
+      public result: string | null = null;
+      public onload: (() => void) | null = null;
+      public onerror: (() => void) | null = null;
+      public readAsDataURL(file: any): void {
+        const mime = file?.type || 'image/png';
+        const b64 = file?.__base64 ?? Buffer.from(file?.__bytes ?? []).toString('base64');
+        this.result = `data:${mime};base64,${b64}`;
+        if (this.onload) this.onload();
+      }
     },
     Date,
     JSON,
@@ -1085,6 +1098,9 @@ function loadSidebarProviderClass(vscodeStub: any): any {
     }
     if (id === '../sessions/projectMemory.js') {
       return require('../src/sessions/projectMemory.js');
+    }
+    if (id === '../chat/imageAttachments.js') {
+      return require('../src/chat/imageAttachments.js');
     }
     return require(id);
   };
@@ -2612,4 +2628,428 @@ test('Logs & Stats renders Estimated Quota per Turn with no-data state, scope di
   assert.match(populatedHtml, /Throttle Planner/);
   assert.match(populatedHtml, /gpt-6\.2-sol&lt;script&gt;/);
   assert.doesNotMatch(populatedHtml, /<script>/);
+});
+
+function makeWebviewJpeg(width = 64, height = 48): Buffer {
+  const buf = Buffer.alloc(35);
+  buf[0] = 0xff; buf[1] = 0xd8;
+  buf[2] = 0xff; buf[3] = 0xe0; buf.writeUInt16BE(16, 4);
+  buf.write('JFIF\0', 6, 'ascii');
+  buf[11] = 1; buf[12] = 1;
+  buf[13] = 0; buf.writeUInt16BE(1, 14); buf.writeUInt16BE(1, 16);
+  buf[18] = 0; buf[19] = 0;
+  buf[20] = 0xff; buf[21] = 0xc0; buf.writeUInt16BE(11, 22);
+  buf[24] = 8;
+  buf.writeUInt16BE(height, 25);
+  buf.writeUInt16BE(width, 27);
+  buf[29] = 1; buf[30] = 1; buf[31] = 0x11; buf[32] = 0;
+  buf[33] = 0xff; buf[34] = 0xd9;
+  return buf;
+}
+
+const WEBVIEW_PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+test('Webview image attachments: CSP scoped, paste JPEG/PNG/text, picker, validation, removal, decode guard, session isolation, draft lifecycle, and metadata-only timeline chips', () => {
+  // Controllable FileReader to verify duplicate-send prevention while decoding
+  const pendingReaders: Array<{ finish: () => void }> = [];
+  (globalThis as any).__TestFileReader = class DeferredFileReader {
+    public result: string | null = null;
+    public onload: (() => void) | null = null;
+    public onerror: (() => void) | null = null;
+    public readAsDataURL(file: any): void {
+      const finish = () => {
+        const mime = file?.type || 'image/png';
+        const b64 = file?.__base64 ?? Buffer.from(file?.__bytes ?? []).toString('base64');
+        this.result = `data:${mime};base64,${b64}`;
+        if (this.onload) this.onload();
+      };
+      if (file?.__defer) {
+        pendingReaders.push({ finish });
+      } else {
+        finish();
+      }
+    }
+  };
+
+  try {
+    const { html, byId, timeline, postedMessages, sendState, sendMessage } = createWebviewHarness();
+
+    // 1. Tightly scoped CSP: img-src data:; only (no http/https/file/vscode-resource)
+    assert.match(
+      html,
+      /Content-Security-Policy" content="default-src 'none'; img-src data:; style-src vscode-webview: 'unsafe-inline'; script-src 'nonce-[^']+';"/
+    );
+    // Markdown images remain blocked (data:, https:, and raw HTML <img> never emit <img> tags)
+    const mdDataHtml = renderSafeMarkdown('![alt](data:image/png;base64,AAAA)');
+    assert.doesNotMatch(mdDataHtml, /<img\b/i);
+    const mdHttpsHtml = renderSafeMarkdown('![alt](https://evil.example/x.png)');
+    assert.doesNotMatch(mdHttpsHtml, /<img\b/i);
+    const mdRawHtml = renderSafeMarkdown('<img src="data:image/png;base64,AAAA">');
+    assert.doesNotMatch(mdRawHtml, /<img\b/i);
+
+    sendState({ sessionId: 'sess-img-1', phase: 'idle', timeline: [] });
+
+    const composer = byId.get('mainComposer')!;
+    const input = byId.get('promptInput')!;
+    const tray = byId.get('composerAttachments')!;
+    const errEl = byId.get('composerAttachError')!;
+    const sendBtn = byId.get('sendBtn')!;
+    const attachBtn = byId.get('attachImageBtn')!;
+
+    // 2. Ordinary text paste is NOT prevented and attaches nothing
+    let textPrevented = false;
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }],
+        files: [],
+      },
+      preventDefault: () => { textPrevented = true; },
+    });
+    assert.equal(textPrevented, false);
+    assert.equal(tray.children.length, 0);
+
+    // 3. Pasting a JPEG prevents default, renders thumbnail, NEVER auto-sends
+    const jpegBytes = makeWebviewJpeg(64, 48);
+    let jpegPrevented = false;
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{
+          kind: 'file',
+          type: 'image/jpeg',
+          getAsFile: () => ({ name: 'photo.jpg', type: 'image/jpeg', size: jpegBytes.length, __bytes: jpegBytes }),
+        }],
+        files: [],
+      },
+      preventDefault: () => { jpegPrevented = true; },
+    });
+    assert.equal(jpegPrevented, true);
+    assert.equal(tray.children.length, 1);
+    assert.equal(postedMessages.filter((m) => m.type === 'sendPrompt').length, 0);
+    const thumb = tray.querySelector('img.composer-attach-thumb');
+    assert.ok(thumb);
+    assert.match(thumb.getAttribute('src') || '', /^data:image\/jpeg;base64,/);
+
+    // 4. Unsupported GIF paste is rejected clearly without losing existing attachment or draft
+    input.value = 'Keep this draft';
+    input.dispatchEvent({ type: 'input' });
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{
+          kind: 'file',
+          type: 'image/gif',
+          getAsFile: () => ({ name: 'anim.gif', type: 'image/gif', size: 6, __bytes: Buffer.from('GIF89a') }),
+        }],
+        files: [],
+      },
+      preventDefault: () => {},
+    });
+    assert.equal(tray.children.length, 1);
+    assert.equal(input.value, 'Keep this draft');
+    assert.match(errEl.querySelector('span')?.textContent || '', /Unsupported image format \(GIF\)/i);
+
+    // 5. Spoofed MIME (GIF bytes claiming image/jpeg) and dimension bomb rejected
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{
+          kind: 'file',
+          type: 'image/jpeg',
+          getAsFile: () => ({ name: 'fake.jpg', type: 'image/jpeg', size: 6, __bytes: Buffer.from('GIF89a') }),
+        }],
+        files: [],
+      },
+      preventDefault: () => {},
+    });
+    assert.equal(tray.children.length, 1);
+    assert.match(errEl.querySelector('span')?.textContent || '', /Unsupported|corrupted/i);
+
+    const bombJpeg = makeWebviewJpeg(5000, 100);
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{
+          kind: 'file',
+          type: 'image/jpeg',
+          getAsFile: () => ({ name: 'bomb.jpg', type: 'image/jpeg', size: bombJpeg.length, __bytes: bombJpeg }),
+        }],
+        files: [],
+      },
+      preventDefault: () => {},
+    });
+    assert.equal(tray.children.length, 1);
+    assert.match(errEl.querySelector('span')?.textContent || '', /dimensions/i);
+
+    // 6. Deferred PNG paste blocks duplicate Send while decoding
+    composer.dispatchEvent({
+      type: 'paste',
+      clipboardData: {
+        items: [{
+          kind: 'file',
+          type: 'image/png',
+          getAsFile: () => ({ name: 'screenshot.png', type: 'image/png', size: WEBVIEW_PNG_1X1.length, __bytes: WEBVIEW_PNG_1X1, __defer: true }),
+        }],
+        files: [],
+      },
+      preventDefault: () => {},
+    });
+    assert.equal(sendBtn.disabled, true);
+    sendBtn.click();
+    assert.equal(postedMessages.filter((m) => m.type === 'sendPrompt').length, 0);
+    pendingReaders.pop()!.finish();
+    assert.equal(sendBtn.disabled, false);
+    assert.equal(tray.children.length, 2);
+
+    // 7. Draft & attachments survive state refresh and stay isolated per session
+    sendState({ sessionId: 'sess-img-1', phase: 'idle', timeline: [] });
+    assert.equal(input.value, 'Keep this draft');
+    assert.equal(tray.children.length, 2);
+
+    sendState({ sessionId: 'sess-img-2', phase: 'idle', timeline: [] });
+    assert.equal(input.value, '');
+    assert.equal(tray.children.length, 0);
+
+    // Picker posts pickImages with NO paths; stale-session imagesPicked is ignored
+    attachBtn.click();
+    const pickReq = postedMessages.at(-1);
+    assert.equal(pickReq.type, 'pickImages');
+    assert.equal(pickReq.sessionId, 'sess-img-2');
+    assert.equal('path' in pickReq, false);
+
+    sendMessage({
+      type: 'imagesPicked',
+      sessionId: 'sess-img-1',
+      attachments: [{
+        id: 'stale-1',
+        name: 'stale.png',
+        mimeType: 'image/png',
+        byteLength: WEBVIEW_PNG_1X1.length,
+        width: 1,
+        height: 1,
+        base64Data: WEBVIEW_PNG_1X1.toString('base64'),
+      }],
+      errors: [],
+    });
+    assert.equal(tray.children.length, 0);
+
+    // Switch back to sess-img-1 -> draft & 2 attachments restored!
+    sendState({ sessionId: 'sess-img-1', phase: 'idle', timeline: [] });
+    assert.equal(input.value, 'Keep this draft');
+    assert.equal(tray.children.length, 2);
+
+    // 8. Remove one thumbnail, keep the other and draft text
+    const firstRemove = tray.querySelector('button.composer-attach-remove');
+    assert.ok(firstRemove);
+    firstRemove.click();
+    assert.equal(tray.children.length, 1);
+    assert.equal(input.value, 'Keep this draft');
+
+    // 9. Mixed send via Ctrl+Enter preserves draft on validation error, clears on ok: true
+    input.dispatchEvent({ type: 'keydown', ctrlKey: true, key: 'Enter', preventDefault: () => {} });
+    const send1 = postedMessages.filter((m) => m.type === 'sendPrompt').at(-1);
+    assert.ok(send1);
+    assert.equal(send1.text, 'Keep this draft');
+    assert.equal(send1.attachments?.length, 1);
+    assert.equal(sendBtn.disabled, true);
+
+    // Duplicate click while send is pending does NOT post a second message
+    const countBeforeDup = postedMessages.filter((m) => m.type === 'sendPrompt').length;
+    sendBtn.click();
+    assert.equal(postedMessages.filter((m) => m.type === 'sendPrompt').length, countBeforeDup);
+
+    // Host rejects -> draft & attachment retained!
+    sendMessage({ type: 'sendPromptResult', requestId: send1.requestId, sessionId: 'sess-img-1', ok: false, error: 'Model rejects images.' });
+    assert.equal(input.value, 'Keep this draft');
+    assert.equal(tray.children.length, 1);
+    assert.equal(sendBtn.disabled, false);
+    assert.match(errEl.querySelector('span')?.textContent || '', /Model rejects images/i);
+
+    // Voice transcript inserts cleanly alongside attached image without auto-send
+    sendMessage({
+      type: 'voiceTranscript',
+      transcript: { requestId: 'v1', sessionId: 'sess-img-1', text: 'please inspect', language: 'en' },
+    });
+    assert.equal(tray.children.length, 1);
+    assert.match(input.value, /please inspect/);
+
+    // Clear text -> image-only send works and clears on acceptance!
+    input.value = '';
+    input.dispatchEvent({ type: 'input' });
+    sendBtn.click();
+    const send2 = postedMessages.filter((m) => m.type === 'sendPrompt').at(-1);
+    assert.equal(send2.text, '');
+    assert.equal(send2.attachments?.length, 1);
+    sendMessage({ type: 'sendPromptResult', requestId: send2.requestId, sessionId: 'sess-img-1', ok: true });
+    assert.equal(tray.children.length, 0);
+    assert.equal(sendBtn.disabled, false);
+
+    // 10. Timeline displays sent attachment chips with NO <img> tag and NO raw base64
+    sendState({
+      sessionId: 'sess-img-1',
+      phase: 'idle',
+      timeline: [{
+        id: 'u-img-1',
+        timestamp: '2026-12-28T12:00:00.000Z',
+        role: 'user',
+        kind: 'message',
+        markdown: '',
+        attachments: [{
+          id: 'a-1',
+          name: 'screenshot.png',
+          mimeType: 'image/png',
+          byteLength: WEBVIEW_PNG_1X1.length,
+          width: 1,
+          height: 1,
+        }],
+      }],
+    });
+    const renderedChip = timeline.querySelector('.msg-attachment-chip');
+    assert.ok(renderedChip);
+    assert.equal(timeline.querySelectorAll('img').length, 0);
+  } finally {
+    delete (globalThis as any).__TestFileReader;
+  }
+});
+
+test('AgentBridgeSidebarProvider validates sendPrompt attachments and pickImages safely without trusting webview paths', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-provider-img-'));
+  const validPngPath = path.join(tmpDir, 'valid.png');
+  const spoofJpgPath = path.join(tmpDir, 'spoof.jpg');
+  const oversizedPngPath = path.join(tmpDir, 'huge.png');
+  fs.writeFileSync(validPngPath, WEBVIEW_PNG_1X1);
+  fs.writeFileSync(spoofJpgPath, Buffer.from('GIF89a'));
+  fs.writeFileSync(oversizedPngPath, Buffer.alloc(6 * 1024 * 1024));
+
+  const posted: any[] = [];
+  const orchestratorCalls: Array<{ text: string; images?: any[] }> = [];
+  let dialogUris: any[] = [];
+  let readFileCalls = 0;
+
+  const vscodeStub = {
+    env: { clipboard: { writeText: async () => {} } },
+    window: {
+      showErrorMessage: () => {},
+      showWarningMessage: () => {},
+      showOpenDialog: async () => dialogUris,
+    },
+    workspace: {
+      workspaceFolders: [{ name: 'repo', uri: { fsPath: tmpDir } }],
+      fs: {
+        stat: async (uri: any) => fs.statSync(uri.fsPath),
+        readFile: async (uri: any) => {
+          readFileCalls += 1;
+          return fs.readFileSync(uri.fsPath);
+        },
+      },
+      getConfiguration: () => ({ update: async () => {} }),
+    },
+    commands: { executeCommand: async () => {} },
+    ConfigurationTarget: { Global: 1 },
+    Uri: { file: (p: string) => ({ scheme: 'file', fsPath: p, path: p }) },
+  };
+
+  const SidebarProvider = loadSidebarProviderClass(vscodeStub);
+  let activeSessionId = 'sess-host-1';
+  const orchestrator = {
+    on: () => {},
+    getStateSnapshot: () => ({ sessionId: activeSessionId, sessionWorkspacePath: tmpDir, timeline: [] }),
+    listSavedSessions: () => [],
+    listExternalCodexThreads: async () => [],
+    handleUserPrompt: async (text: string, _ws: string, opts?: any) => {
+      orchestratorCalls.push({ text, images: opts?.images });
+      opts?.onAccepted?.();
+    },
+  };
+
+  const provider = new SidebarProvider({
+    extensionUri: { toString: () => 'vscode-webview://ext' },
+    orchestrator,
+    telemetry: { getSummary: async () => ({}) },
+    usageManager: { on: () => {} },
+    promptStore: { isCustomized: () => false, getPath: () => '/tmp/p.md' },
+    refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+    startupWarnings: [],
+  });
+
+  let receiveHandler: ((msg: any) => Promise<void>) | null = null;
+  provider.resolveWebviewView({
+    webview: {
+      options: {},
+      html: '',
+      postMessage: async (m: any) => { posted.push(m); return true; },
+      onDidReceiveMessage: (cb: any) => {
+        receiveHandler = cb;
+        return { dispose: () => {} };
+      },
+    },
+    visible: true,
+    onDidChangeVisibility: () => ({ dispose: () => {} }),
+    onDidDispose: () => ({ dispose: () => {} }),
+  });
+
+  try {
+    // 1. pickImages validates magic bytes and rejects oversized BEFORE reading bytes
+    dialogUris = [
+      { scheme: 'file', fsPath: oversizedPngPath, path: oversizedPngPath },
+      { scheme: 'file', fsPath: spoofJpgPath, path: spoofJpgPath },
+      { scheme: 'file', fsPath: validPngPath, path: validPngPath },
+    ];
+    await receiveHandler!({ type: 'pickImages', sessionId: activeSessionId, existingCount: 0, existingBytes: 0 });
+    assert.equal(readFileCalls, 2, 'oversized file must be rejected via stat before reading bytes');
+    const picked = [...posted].reverse().find((m) => m.type === 'imagesPicked');
+    assert.ok(picked);
+    assert.equal(picked.attachments.length, 1);
+    assert.equal(picked.attachments[0].mimeType, 'image/png');
+    assert.equal('path' in picked.attachments[0], false);
+    assert.equal(picked.errors.length, 2);
+
+    // 2. Crafted sendPrompt with a local path and no valid base64 is rejected without reading any file
+    const readsBefore = readFileCalls;
+    await receiveHandler!({
+      type: 'sendPrompt',
+      requestId: 'r-evil',
+      sessionId: activeSessionId,
+      text: 'read /etc/passwd',
+      attachments: [{
+        id: 'x',
+        name: 'passwd',
+        mimeType: 'image/png',
+        path: '/etc/passwd',
+        filePath: '/etc/passwd',
+        base64Data: '',
+      }],
+    });
+    assert.equal(readFileCalls, readsBefore);
+    assert.equal(orchestratorCalls.length, 0);
+    const evilRes = [...posted].reverse().find((m) => m.type === 'sendPromptResult' && m.requestId === 'r-evil');
+    assert.equal(evilRes.ok, false);
+
+    // 3. Valid sendPrompt forwards verified transient image and accepts cleanly
+    await receiveHandler!({
+      type: 'sendPrompt',
+      requestId: 'r-ok',
+      sessionId: activeSessionId,
+      text: '',
+      attachments: [{
+        id: 'ok-1',
+        name: 'valid.png',
+        mimeType: 'image/png',
+        base64Data: WEBVIEW_PNG_1X1.toString('base64'),
+      }],
+    });
+    assert.equal(orchestratorCalls.length, 1);
+    assert.equal(orchestratorCalls[0].images?.length, 1);
+    assert.equal(orchestratorCalls[0].images?.[0].mimeType, 'image/png');
+    const okRes = [...posted].reverse().find((m) => m.type === 'sendPromptResult' && m.requestId === 'r-ok');
+    assert.equal(okRes.ok, true);
+  } finally {
+    provider.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

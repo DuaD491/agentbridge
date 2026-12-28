@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { captureBaselineSnapshot, capturePostHeliumDelta } from '../src/drivers/gitSnapshot.js';
+import { validateImageBuffer } from '../src/chat/imageAttachments.js';
+import { ChatSessionStore } from '../src/sessions/chatSessionStore.js';
 import {
   ASTRA_TURN_JSON_SCHEMA,
   clampAstraEffort,
@@ -2060,6 +2062,221 @@ test('Orchestrator records actual model, role, and effort for throttle planner, 
     };
     await orch.handleUserPrompt('Run with failing journal', tmpDir);
     assert.equal(orch.getStateSnapshot().phase, 'idle');
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeValidJpegAttachment(name = 'ui-bug.jpg', width = 640, height = 480) {
+  const buf = Buffer.alloc(35);
+  buf[0] = 0xff; buf[1] = 0xd8;
+  buf[2] = 0xff; buf[3] = 0xe0; buf.writeUInt16BE(16, 4);
+  buf.write('JFIF\0', 6, 'ascii');
+  buf[11] = 1; buf[12] = 1;
+  buf[13] = 0; buf.writeUInt16BE(1, 14); buf.writeUInt16BE(1, 16);
+  buf[18] = 0; buf[19] = 0;
+  buf[20] = 0xff; buf[21] = 0xc0; buf.writeUInt16BE(11, 22);
+  buf[24] = 8;
+  buf.writeUInt16BE(height, 25);
+  buf.writeUInt16BE(width, 27);
+  buf[29] = 1; buf[30] = 1; buf[31] = 0x11; buf[32] = 0;
+  buf[33] = 0xff; buf[34] = 0xd9;
+  const res = validateImageBuffer({ bytes: buf, name });
+  assert.ok(res.ok);
+  return res.attachment;
+}
+
+test('Orchestrator forwards JPEG/PNG images for image-only and mixed turns, keeps bytes out of storage/telemetry, and handles text-only planner models cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-orch-img-'));
+  const sessionStore = new ChatSessionStore(tmpDir);
+  const store = new TelemetryStore(tmpDir);
+  const jpeg = makeValidJpegAttachment('mockup.jpg', 320, 200);
+  const pngBytes = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const pngRes = validateImageBuffer({ bytes: pngBytes, name: 'screenshot.png' });
+  assert.ok(pngRes.ok);
+  const png = pngRes.attachment;
+
+  const codexTurns: Array<{ model?: string; text: string; images?: any[] }> = [];
+  const heliumPrompts: string[] = [];
+
+  const codex: ICodexDriver = {
+    listModels: async () => [],
+    startThread: async () => 'thr-img',
+    runTurn: async (opts) => {
+      codexTurns.push({ model: opts.model, text: opts.text, images: opts.images });
+      if (codexTurns.length === 1) {
+        return {
+          turnId: 't1',
+          rawText: '{}',
+          durationMs: 10,
+          parsed: {
+            mode: 'chat_only',
+            chat_response: 'I see the image.',
+            delegation: null,
+          } as any,
+        };
+      }
+      return {
+        turnId: 't2',
+        rawText: '{}',
+        durationMs: 10,
+        parsed: {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating visual update.',
+          delegation: {
+            task_title: 'Update button alignment',
+            review_needed: false,
+            review_reason: 'Small visual fix.',
+            helium_instructions: {
+              objective: 'Align the Send button right beside the attach icon as shown.',
+              target_files: ['src/webview/webviewHtml.ts'],
+              invariants_to_preserve: ['Keep Ctrl+Enter working.'],
+              verification_commands: [],
+            },
+            sol_verification: {
+              effort: 'low',
+              must_verify: ['Verify alignment matches described mockup.'],
+              summary_instructions: 'Summarize update.',
+            },
+          },
+        } as any,
+      };
+    },
+    dispose: () => {},
+  };
+
+  const helium: IHeliumDriver = {
+    listModels: async () => [],
+    runHelium: async (opts) => {
+      heliumPrompts.push(opts.prompt);
+      return {
+        conversationId: 'hel-img',
+        status: 'SUCCESS',
+        responseText: 'Updated button alignment.',
+        durationSeconds: 1,
+        stepsSummary: [],
+      };
+    },
+  };
+
+  let astraModel = 'gpt-6.3-astra';
+  let throttleModel = 'gpt-text-only';
+  let reserveActive = false;
+  const codexModels: any[] = [
+    { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', provider: 'codex', inputModalities: ['text', 'image'], efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-text-only', displayName: 'Text Only', provider: 'codex', inputModalities: ['text'], efforts: ['low', 'medium', 'high'] },
+    { id: 'gpt-6.2-sol', displayName: 'GPT-6.2 Sol', provider: 'codex', inputModalities: ['text', 'image'], efforts: ['low', 'medium', 'high'] },
+  ];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: true,
+      planType: 'plus',
+      primaryUsedPct: reserveActive ? 85 : 20,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: Math.floor(Date.now() / 1000) + 3600,
+      secondaryUsedPct: 10,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: Math.floor(Date.now() / 1000) + 86400,
+    }),
+    readAntigravityUsage: async () => [],
+  });
+
+  const orch = new AgentBridgeOrchestrator({
+    codex,
+    helium,
+    telemetry: store,
+    usageManager,
+    sessionStore,
+    getConfig: () => ({
+      astraModel,
+      astraEffort: 'medium',
+      astraThrottleMode: 'alternate_model',
+      astraThrottleModel: throttleModel,
+      astraThrottleEffort: 'high',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      reviewPassEnabled: false,
+      reviewerEffort: 'medium',
+      reviewerStrategy: 'auto',
+      reviewerPriorityOrder: ['sonnet', 'neon', 'sol'],
+      heliumSkipPermissions: true,
+    }),
+    getDiscoveredModels: () => ({ codexModels, heliumModels: [] }),
+    gitHooks: {
+      captureBaseline: async (ws) => ({ workspacePath: ws, headSha: 'abc', dirtyFiles: [], untrackedFiles: [], timestampIso: new Date().toISOString() } as any),
+      captureDelta: async () => ({ changedFiles: [], statusShort: '', diffText: '', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  try {
+    // 1. Image-only turn succeeds and attaches JPEG to codex.runTurn + metadata-only timeline
+    let accepted1 = false;
+    await orch.handleUserPrompt('', tmpDir, {
+      images: [jpeg],
+      onAccepted: () => { accepted1 = true; },
+    });
+    assert.equal(accepted1, true);
+    assert.equal(codexTurns.length, 1);
+    assert.equal(codexTurns[0].images?.length, 1);
+    assert.equal(codexTurns[0].images?.[0].base64Data, jpeg.base64Data);
+    assert.match(codexTurns[0].text, /helium_instructions\.objective/i);
+
+    const userMsg1 = orch.getStateSnapshot().timeline.find((e) => e.role === 'user');
+    assert.ok(userMsg1?.attachments?.length === 1);
+    assert.equal((userMsg1.attachments[0] as any).base64Data, undefined);
+    assert.equal(orch.getStateSnapshot().sessionTitle, 'Image: mockup.jpg');
+
+    // 2. Reserve active with text-only throttle planner falls back to image-capable primary Astra
+    reserveActive = true;
+    await orch.handleUserPrompt('Fix this layout', tmpDir, { images: [png] });
+    assert.equal(codexTurns.length, 2);
+    assert.equal(codexTurns[1].model, 'gpt-6.3-astra');
+    assert.equal(codexTurns[1].images?.length, 1);
+    assert.equal(codexTurns[1].images?.[0].mimeType, 'image/png');
+    assert.equal(heliumPrompts.length, 1);
+    // Helium prompt contains text brief only — never raw base64
+    assert.ok(!heliumPrompts[0].includes(png.base64Data));
+    assert.ok(!heliumPrompts[0].includes(jpeg.base64Data));
+
+    // 3. Reserve active with image-capable throttle planner sends image to throttle planner
+    throttleModel = 'gpt-6.2-sol';
+    await orch.handleUserPrompt('Check spacing', tmpDir, { images: [jpeg] });
+    assert.equal(codexTurns.length, 3);
+    assert.equal(codexTurns[2].model, 'gpt-6.2-sol');
+    assert.equal(codexTurns[2].images?.length, 1);
+
+    // 4. Text-only primary & text-only throttle rejects BEFORE acceptance (never drops image)
+    astraModel = 'gpt-text-only';
+    throttleModel = 'gpt-text-only';
+    let acceptedBad = false;
+    await assert.rejects(
+      () =>
+        orch.handleUserPrompt('Should fail', tmpDir, {
+          images: [jpeg],
+          onAccepted: () => { acceptedBad = true; },
+        }),
+      /does not support image inputs/i
+    );
+    assert.equal(acceptedBad, false);
+    assert.equal(codexTurns.length, 3);
+
+    // 5. Verify zero base64 or data URLs leaked into persisted session JSON or telemetry export
+    const sessionDisk = fs.readFileSync(path.join(tmpDir, 'chat-sessions.json'), 'utf8');
+    assert.ok(!sessionDisk.includes(jpeg.base64Data));
+    assert.ok(!sessionDisk.includes(png.base64Data));
+    assert.doesNotMatch(sessionDisk, /data:image\//i);
+    assert.match(sessionDisk, /mockup\.jpg/);
+
+    const telemetryBundle = JSON.stringify(await store.exportBundle());
+    assert.ok(!telemetryBundle.includes(jpeg.base64Data));
+    assert.ok(!telemetryBundle.includes(png.base64Data));
+    assert.doesNotMatch(telemetryBundle, /data:image\//i);
   } finally {
     orch.dispose();
     store.dispose();

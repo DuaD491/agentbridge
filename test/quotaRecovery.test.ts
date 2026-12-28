@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { WorkspaceSnapshot } from '../src/drivers/gitSnapshot.js';
+import { validateImageBuffer } from '../src/chat/imageAttachments.js';
 import {
   AgentBridgeOrchestrator,
   type ICodexDriver,
@@ -3671,6 +3672,129 @@ test('UsageJournal handles unavailable coordination, bounded retention, conserva
     const serialized = JSON.stringify(bundle.modelQuotaUsage);
     assert.doesNotMatch(serialized, /userPrompt|diffText|transcript|apiKey|workspacePath/i);
   } finally {
+    store.dispose();
+    fs.rmSync(storageDir, { recursive: true, force: true });
+  }
+});
+
+test('Quota recovery retains attached images in memory for Codex retry, never falls back to text-only Antigravity, and clears images on cancel', async () => {
+  const storageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-quota-img-'));
+  const store = new TelemetryStore(storageDir);
+  const pngRes = validateImageBuffer({
+    bytes: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    ),
+    name: 'retry-shot.png',
+  });
+  assert.ok(pngRes.ok);
+  const image = pngRes.attachment;
+
+  let codexExhausted = true;
+  let antigravityFallbackCalls = 0;
+  const codexCalls: Array<{ text: string; images?: any[] }> = [];
+
+  const usageManager = new ActiveUsageManager({
+    readCodexRateLimits: async () => ({
+      ordinaryUsageAllowed: !codexExhausted,
+      planType: 'plus',
+      primaryUsedPct: codexExhausted ? 100 : 10,
+      primaryWindowMins: 300,
+      primaryResetsAtUnix: Math.floor(Date.now() / 1000) + 60,
+      secondaryUsedPct: 10,
+      secondaryWindowMins: 10080,
+      secondaryResetsAtUnix: Math.floor(Date.now() / 1000) + 86400,
+    }),
+    readAntigravityUsage: async () => [
+      {
+        name: 'Claude',
+        buckets: [
+          { id: 'c5', name: '5h', window: '5h', remaining_fraction: 0.9 },
+          { id: 'cw', name: 'weekly', window: 'weekly', remaining_fraction: 0.9 },
+        ],
+      },
+    ],
+  });
+
+  const codex: ICodexDriver = {
+    listModels: async () => [],
+    startThread: async () => 'thr-qimg',
+    runTurn: async (opts) => {
+      codexCalls.push({ text: opts.text, images: opts.images });
+      return {
+        turnId: 't-ok',
+        rawText: '{}',
+        durationMs: 10,
+        parsed: {
+          mode: 'chat_only',
+          chat_response: 'Got the retried image!',
+          delegation: null,
+        } as any,
+      };
+    },
+    dispose: () => {},
+  };
+
+  const helium: IHeliumDriver = {
+    listModels: async () => [],
+    runHelium: async () => {
+      throw new Error('should not run helium');
+    },
+    runReview: async () => {
+      antigravityFallbackCalls += 1;
+      throw new Error('text-only Antigravity fallback must NEVER run for image turns');
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex,
+    helium,
+    telemetry: store,
+    usageManager,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+    }),
+    getDiscoveredModels: () => ({
+      codexModels: [{ id: 'gpt-6.3-astra', displayName: 'Astra', provider: 'codex', inputModalities: ['text', 'image'] }],
+      heliumModels: [{ id: 'claude-sonnet-5-5-medium', displayName: 'Sonnet', provider: 'antigravity' }],
+    }),
+    setTimer: () => ({} as any),
+    clearTimer: () => {},
+  });
+
+  try {
+    await orch.handleUserPrompt('Inspect this screenshot', storageDir, { images: [image] });
+    assert.equal(antigravityFallbackCalls, 0);
+    assert.equal(codexCalls.length, 0);
+    assert.equal(orch.getStateSnapshot().phase, 'waiting_for_quota');
+    assert.deepEqual(orch.getStateSnapshot().quotaWait?.affectedPools, ['codex']);
+    assert.equal(orch.getStateSnapshot().quotaWait?.attachmentCount, 1);
+    assert.match(orch.getStateSnapshot().quotaWait?.reason || '', /Antigravity fallback cannot receive image attachments/i);
+
+    // Codex recovers -> retry sends the EXACT retained image to Codex!
+    codexExhausted = false;
+    await orch.retryWaitingQuota();
+    assert.equal(antigravityFallbackCalls, 0);
+    assert.equal(codexCalls.length, 1);
+    assert.equal(codexCalls[0].images?.length, 1);
+    assert.equal(codexCalls[0].images?.[0].base64Data, image.base64Data);
+    assert.equal(orch.getStateSnapshot().phase, 'idle');
+
+    // Cancel clears retained transient images immediately
+    codexExhausted = true;
+    await orch.handleUserPrompt('Cancel me', storageDir, { images: [image] });
+    assert.equal(orch.getStateSnapshot().phase, 'waiting_for_quota');
+    const pendingImagesBefore = (orch as any).pendingResume?.images;
+    assert.equal(pendingImagesBefore?.length, 1);
+    orch.cancelActiveRun();
+    assert.equal((orch as any).pendingResume, null);
+    assert.equal(pendingImagesBefore.length, 0);
+  } finally {
+    orch.dispose();
     store.dispose();
     fs.rmSync(storageDir, { recursive: true, force: true });
   }

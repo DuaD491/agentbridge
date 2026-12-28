@@ -18,7 +18,21 @@ import {
 } from '../orchestrator/schemas.js';
 import type { AgentBridgeOrchestrator } from '../orchestrator/stateMachine.js';
 import type { TelemetryStore } from '../telemetry/store.js';
-import type { DiscoveredModel, InterventionTarget, ProjectMemoryCategory } from '../types.js';
+import {
+  formatByteSize,
+  MAX_IMAGE_BYTES,
+  MAX_IMAGES_PER_MESSAGE,
+  MAX_TOTAL_IMAGE_BYTES,
+  redactImageDataUrls,
+  validateImageBuffer,
+  validateIncomingImageAttachments,
+} from '../chat/imageAttachments.js';
+import type {
+  DiscoveredModel,
+  InterventionTarget,
+  ProjectMemoryCategory,
+  TransientImageAttachment,
+} from '../types.js';
 import type { ActiveUsageManager } from '../usage/usageManager.js';
 import { normalizeReviewerPriorityOrder } from '../usage/usageManager.js';
 import {
@@ -418,7 +432,7 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
           await this.handleWebviewMessage(msg);
         } catch (err) {
           vscode.window.showErrorMessage(
-            `AgentBridge: ${err instanceof Error ? err.message : String(err)}`
+            `AgentBridge: ${redactImageDataUrls(err instanceof Error ? err.message : String(err))}`
           );
         }
       })
@@ -1250,6 +1264,196 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async handlePickImages(msg: any): Promise<void> {
+    if (!this.view) return;
+    const activeSid = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '');
+    const reqSid = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : activeSid;
+    const postPicked = (attachments: TransientImageAttachment[], errors: string[]) => {
+      if (!this.view) return;
+      void this.view.webview.postMessage({
+        type: 'imagesPicked',
+        sessionId: reqSid,
+        attachments,
+        errors,
+      });
+    };
+
+    if (reqSid !== activeSid) {
+      postPicked([], ['Active chat changed before attaching images.']);
+      return;
+    }
+
+    const rawExistingCount = Number(msg.existingCount);
+    const existingCount =
+      Number.isFinite(rawExistingCount) && rawExistingCount > 0
+        ? Math.min(Math.floor(rawExistingCount), MAX_IMAGES_PER_MESSAGE)
+        : 0;
+    const rawExistingBytes = Number(msg.existingBytes);
+    const existingBytes =
+      Number.isFinite(rawExistingBytes) && rawExistingBytes > 0
+        ? Math.min(Math.floor(rawExistingBytes), MAX_TOTAL_IMAGE_BYTES)
+        : 0;
+
+    if (existingCount >= MAX_IMAGES_PER_MESSAGE) {
+      postPicked([], [`You can attach up to ${MAX_IMAGES_PER_MESSAGE} images per message.`]);
+      return;
+    }
+
+    if (typeof vscode.window?.showOpenDialog !== 'function') {
+      postPicked([], ['File picker is unavailable in this environment.']);
+      return;
+    }
+
+    const uris = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      openLabel: 'Attach Images',
+      filters: {
+        'JPEG & PNG Images': ['jpg', 'jpeg', 'png'],
+      },
+    });
+    if (!uris || uris.length === 0) {
+      return;
+    }
+
+    // Drop immediately if the user switched sessions while the dialog was open.
+    if (String(this.orchestrator.getStateSnapshot?.()?.sessionId || '') !== reqSid) {
+      return;
+    }
+
+    const attachments: TransientImageAttachment[] = [];
+    const errors: string[] = [];
+    let runningCount = existingCount;
+    let runningBytes = existingBytes;
+
+    for (const uri of uris) {
+      if (runningCount >= MAX_IMAGES_PER_MESSAGE) {
+        errors.push(`Limit reached: you can attach up to ${MAX_IMAGES_PER_MESSAGE} images per message.`);
+        break;
+      }
+      if (!uri || uri.scheme !== 'file') {
+        errors.push('Only local JPEG and PNG files can be attached.');
+        continue;
+      }
+      const displayName = path.basename(uri.fsPath || uri.path || 'image');
+      try {
+        let fileSize: number | null = null;
+        if (typeof vscode.workspace?.fs?.stat === 'function') {
+          const st = await vscode.workspace.fs.stat(uri);
+          fileSize = typeof st?.size === 'number' ? st.size : null;
+        } else if (uri.fsPath) {
+          const st = await fs.promises.stat(uri.fsPath);
+          fileSize = st.size;
+        }
+        if (fileSize !== null && fileSize > MAX_IMAGE_BYTES) {
+          errors.push(
+            `${displayName}: File size (${formatByteSize(fileSize)}) exceeds the maximum allowed ${formatByteSize(MAX_IMAGE_BYTES)} per image.`
+          );
+          continue;
+        }
+
+        const bytes =
+          typeof vscode.workspace?.fs?.readFile === 'function'
+            ? await vscode.workspace.fs.readFile(uri)
+            : await fs.promises.readFile(uri.fsPath);
+
+        const validated = validateImageBuffer({
+          bytes,
+          name: displayName,
+        });
+        if (!validated.ok) {
+          errors.push(`${displayName}: ${validated.error}`);
+          continue;
+        }
+        if (runningBytes + validated.attachment.byteLength > MAX_TOTAL_IMAGE_BYTES) {
+          errors.push(
+            `${displayName}: Combined image size would exceed the maximum allowed ${formatByteSize(MAX_TOTAL_IMAGE_BYTES)} per message.`
+          );
+          continue;
+        }
+        attachments.push(validated.attachment);
+        runningCount += 1;
+        runningBytes += validated.attachment.byteLength;
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        errors.push(`${displayName}: Failed to read image (${redactImageDataUrls(detail)}).`);
+      }
+    }
+
+    if (String(this.orchestrator.getStateSnapshot?.()?.sessionId || '') !== reqSid) {
+      return;
+    }
+
+    postPicked(attachments, errors);
+  }
+
+  private async handleSendPrompt(msg: any): Promise<void> {
+    const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+    const activeSid = String(this.orchestrator.getStateSnapshot?.()?.sessionId || '');
+    const reqSid = typeof msg.sessionId === 'string' && msg.sessionId ? msg.sessionId : activeSid;
+    const postSendResult = (ok: boolean, error?: string) => {
+      if (!this.view || !requestId) return;
+      void this.view.webview.postMessage({
+        type: 'sendPromptResult',
+        requestId,
+        sessionId: reqSid,
+        ok,
+        ...(error ? { error: redactImageDataUrls(error) } : {}),
+      });
+    };
+
+    const fail = (message: string) => {
+      if (requestId) {
+        postSendResult(false, message);
+        return;
+      }
+      throw new Error(message);
+    };
+
+    const ws = this.getActiveWorkspacePath();
+    if (!ws) {
+      fail('Open a workspace folder in VS Code before running AgentBridge.');
+      return;
+    }
+
+    if (typeof msg.sessionId === 'string' && msg.sessionId && msg.sessionId !== activeSid) {
+      fail('Active chat changed — your draft and attachments were kept. Try sending again.');
+      return;
+    }
+
+    const validation = validateIncomingImageAttachments(msg.attachments);
+    if (!validation.ok) {
+      fail(validation.error);
+      return;
+    }
+
+    const text = String(msg.text || '');
+    if (!text.trim() && validation.attachments.length === 0) {
+      fail('Enter a message or attach a JPEG/PNG image before sending.');
+      return;
+    }
+
+    let accepted = false;
+    try {
+      await this.orchestrator.handleUserPrompt(text, ws, {
+        ...(validation.attachments.length > 0 ? { images: validation.attachments } : {}),
+        onAccepted: () => {
+          accepted = true;
+          postSendResult(true);
+        },
+      });
+      if (!accepted) {
+        postSendResult(false, 'Message was not accepted.');
+      }
+    } catch (err) {
+      const detail = redactImageDataUrls(err instanceof Error ? err.message : String(err));
+      if (!accepted) {
+        fail(detail);
+      } else {
+        throw new Error(detail);
+      }
+    }
+  }
+
   private async handleWebviewMessage(msg: any): Promise<void> {
     if (!msg || typeof msg.type !== 'string') return;
 
@@ -1343,12 +1547,12 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
         await this.handleProjectMemoryMessage(msg);
         break;
       }
+      case 'pickImages': {
+        await this.handlePickImages(msg);
+        break;
+      }
       case 'sendPrompt': {
-        const ws = this.getActiveWorkspacePath();
-        if (!ws) {
-          throw new Error('Open a workspace folder in VS Code before running AgentBridge.');
-        }
-        await this.orchestrator.handleUserPrompt(String(msg.text || ''), ws);
+        await this.handleSendPrompt(msg);
         break;
       }
       case 'cancelRun': {

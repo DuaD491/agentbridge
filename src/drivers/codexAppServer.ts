@@ -1,6 +1,14 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import type { DiscoveredModel, ReasoningEffort } from '../types.js';
+import type {
+  DiscoveredModel,
+  ReasoningEffort,
+  TransientImageAttachment,
+} from '../types.js';
+import {
+  redactImageDataUrls,
+  validateIncomingImageAttachments,
+} from '../chat/imageAttachments.js';
 import { classifyQuotaError, QuotaExhaustedError } from '../usage/quotaError.js';
 
 interface JsonRpcPending {
@@ -46,6 +54,7 @@ export interface CodexThreadMessage {
 export interface RunTurnOptions {
   threadId: string;
   text: string;
+  images?: TransientImageAttachment[];
   model?: string;
   effort?: ReasoningEffort;
   cwd?: string;
@@ -160,7 +169,7 @@ export class CodexAppServerClient extends EventEmitter {
           clearTimeout(entry.timer);
           if (msg.error) {
             const errObj = msg.error && typeof msg.error === 'object' ? msg.error : null;
-            const errMsg = errObj?.message || JSON.stringify(msg.error);
+            const errMsg = redactImageDataUrls(errObj?.message || JSON.stringify(msg.error));
             const errData: Record<string, unknown> | null = errObj
               ? {
                   ...errObj,
@@ -289,6 +298,14 @@ export class CodexAppServerClient extends EventEmitter {
         efforts: Array.isArray(m.supportedReasoningEfforts)
           ? m.supportedReasoningEfforts.map((e: any) => String(e.reasoningEffort))
           : ['low', 'medium', 'high'],
+        inputModalities: Array.isArray(m.inputModalities)
+          ? m.inputModalities
+              .map((mod: any) => String(mod))
+              .filter(
+                (mod: string): mod is 'text' | 'image' | 'audio' =>
+                  mod === 'text' || mod === 'image' || mod === 'audio'
+              )
+          : undefined,
         isDefault: Boolean(m.isDefault),
       }));
   }
@@ -515,6 +532,16 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   public async runTurn<T = string>(opts: RunTurnOptions): Promise<TurnExecutionResult<T>> {
+    const hasImages = Array.isArray(opts.images) && opts.images.length > 0;
+    let validatedImages: TransientImageAttachment[] = [];
+    if (hasImages) {
+      const validation = validateIncomingImageAttachments(opts.images);
+      if (!validation.ok) {
+        throw new Error(`Invalid image attachment: ${validation.error}`);
+      }
+      validatedImages = validation.attachments;
+    }
+
     await this.ensureStarted();
 
     let activeTurnId: string | null = null;
@@ -580,7 +607,9 @@ export class CodexAppServerClient extends EventEmitter {
           }
           if (turn.status === 'failed') {
             const errObj = turn.error && typeof turn.error === 'object' ? turn.error : null;
-            const errMsg = errObj?.message || JSON.stringify(turn.error || 'Unknown turn failure');
+            const errMsg = redactImageDataUrls(
+              errObj?.message || JSON.stringify(turn.error || 'Unknown turn failure')
+            );
             const errData: Record<string, unknown> = {
               ...(errObj || {}),
               ...(errObj?.data && typeof errObj.data === 'object' ? errObj.data : {}),
@@ -658,15 +687,24 @@ export class CodexAppServerClient extends EventEmitter {
               networkAccess: false,
             };
 
+      const turnInput: Array<Record<string, unknown>> = [];
+      if (opts.text.length > 0 || validatedImages.length === 0) {
+        turnInput.push({
+          type: 'text',
+          text: opts.text,
+          text_elements: [],
+        });
+      }
+      for (const img of validatedImages) {
+        turnInput.push({
+          type: 'image',
+          url: `data:${img.mimeType};base64,${img.base64Data}`,
+        });
+      }
+
       const turnParams: Record<string, unknown> = {
         threadId: opts.threadId,
-        input: [
-          {
-            type: 'text',
-            text: opts.text,
-            text_elements: [],
-          },
-        ],
+        input: turnInput,
         approvalPolicy: 'never',
         sandboxPolicy,
       };

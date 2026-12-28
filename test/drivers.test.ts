@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { AntigravityHeliumDriver, sanitizePromptForArgv } from '../src/drivers/antigravityHelium.js';
 import { CodexAppServerClient } from '../src/drivers/codexAppServer.js';
+import { validateImageBuffer } from '../src/chat/imageAttachments.js';
 import { isQuotaExhaustedError } from '../src/usage/quotaError.js';
 
 function writeExecutableScript(dir: string, name: string, source: string): string {
@@ -458,6 +459,185 @@ console.log(JSON.stringify({
         return true;
       }
     );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function makeTestJpeg(width = 2, height = 2): Buffer {
+  const buf = Buffer.alloc(35);
+  buf[0] = 0xff; buf[1] = 0xd8;
+  buf[2] = 0xff; buf[3] = 0xe0; buf.writeUInt16BE(16, 4);
+  buf.write('JFIF\0', 6, 'ascii');
+  buf[11] = 1; buf[12] = 1;
+  buf[13] = 0; buf.writeUInt16BE(1, 14); buf.writeUInt16BE(1, 16);
+  buf[18] = 0; buf[19] = 0;
+  buf[20] = 0xff; buf[21] = 0xc0; buf.writeUInt16BE(11, 22);
+  buf[24] = 8;
+  buf.writeUInt16BE(height, 25);
+  buf.writeUInt16BE(width, 27);
+  buf[29] = 1; buf[30] = 1; buf[31] = 0x11; buf[32] = 0;
+  buf[33] = 0xff; buf[34] = 0xd9;
+  return buf;
+}
+
+const TEST_PNG_1X1 = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64'
+);
+
+test('CodexAppServerClient parses inputModalities, serializes verified turn/start image inputs, rejects invalid images, and redacts data URLs in errors', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-codex-img-'));
+  const logPath = path.join(tmpDir, 'requests.ndjson');
+  try {
+    const fakeCodex = writeExecutableScript(
+      tmpDir,
+      'fake-codex-img.js',
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const rl = require('node:readline').createInterface({ input: process.stdin });
+let turnSeq = 0;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'turn/start') {
+    fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(msg.params) + '\\n');
+    const turnId = 'turn-' + (++turnSeq);
+    const shouldFailWithDataUrl = (msg.params.input || []).some((i) => i.type === 'text' && i.text.includes('FAIL_WITH_DATA_URL'));
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { turn: { id: turnId } } }) + '\\n');
+    if (shouldFailWithDataUrl) {
+      process.stdout.write(JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'turn/completed',
+        params: {
+          threadId: msg.params.threadId,
+          turn: {
+            id: turnId,
+            status: 'failed',
+            error: { message: 'Rejected data:image/jpeg;base64,SECRETBYTES1234== payload' }
+          }
+        }
+      }) + '\\n');
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'item/completed',
+      params: { threadId: msg.params.threadId, turnId, item: { type: 'agentMessage', text: 'ok' } }
+    }) + '\\n');
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'turn/completed',
+      params: { threadId: msg.params.threadId, turn: { id: turnId, status: 'completed', durationMs: 5 } }
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\\n');
+  } else if (msg.method === 'model/list') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        data: [
+          { id: 'gpt-6.3-astra', displayName: 'GPT-6.3 Astra', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'medium' }] },
+          { id: 'gpt-text-only', displayName: 'Text Only', inputModalities: ['text'], supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+          { id: 'gpt-default-mod', displayName: 'Default Modalities', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] },
+        ]
+      }
+    }) + '\\n');
+  } else if (msg.method === 'thread/start') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: 'thr-img-1' } } }) + '\\n');
+  }
+});
+`
+    );
+
+    const client = new CodexAppServerClient(fakeCodex);
+    try {
+      const models = await client.listModels();
+      assert.deepEqual(models.find((m) => m.id === 'gpt-6.3-astra')?.inputModalities, ['text', 'image']);
+      assert.deepEqual(models.find((m) => m.id === 'gpt-text-only')?.inputModalities, ['text']);
+      assert.equal(models.find((m) => m.id === 'gpt-default-mod')?.inputModalities, undefined);
+
+      const threadId = await client.startThread({ model: 'gpt-6.3-astra', cwd: tmpDir });
+
+      // 1. Text-only turn stays unchanged
+      await client.runTurn({ threadId, text: 'hello text only' });
+
+      // 2. Mixed text + JPEG + PNG
+      const jpegRes = validateImageBuffer({ bytes: makeTestJpeg(4, 3), name: 'photo.jpg' });
+      const pngRes = validateImageBuffer({ bytes: TEST_PNG_1X1, name: 'shot.png' });
+      assert.ok(jpegRes.ok && pngRes.ok);
+      await client.runTurn({
+        threadId,
+        text: 'compare these two',
+        images: [jpegRes.attachment, pngRes.attachment],
+      });
+
+      // 3. Image-only turn omits empty text item
+      await client.runTurn({
+        threadId,
+        text: '',
+        images: [jpegRes.attachment],
+      });
+
+      // 4. Invalid image rejected before sending RPC
+      await assert.rejects(
+        () =>
+          client.runTurn({
+            threadId,
+            text: 'spoof',
+            images: [{
+              id: 'bad-1',
+              name: 'evil.jpg',
+              mimeType: 'image/jpeg',
+              byteLength: 6,
+              width: 1,
+              height: 1,
+              base64Data: Buffer.from('GIF89a').toString('base64'),
+            }],
+          }),
+        /Invalid image attachment/i
+      );
+
+      // 5. Error echoing data:image/... is redacted
+      await assert.rejects(
+        () =>
+          client.runTurn({
+            threadId,
+            text: 'FAIL_WITH_DATA_URL',
+            images: [jpegRes.attachment],
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.doesNotMatch(err.message, /SECRETBYTES1234/);
+          assert.match(err.message, /\[redacted-image-data\]/);
+          return true;
+        }
+      );
+
+      const recorded = fs
+        .readFileSync(logPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
+      assert.equal(recorded.length, 4);
+
+      assert.deepEqual(recorded[0].input, [
+        { type: 'text', text: 'hello text only', text_elements: [] },
+      ]);
+      assert.deepEqual(recorded[1].input, [
+        { type: 'text', text: 'compare these two', text_elements: [] },
+        { type: 'image', url: `data:image/jpeg;base64,${jpegRes.attachment.base64Data}` },
+        { type: 'image', url: `data:image/png;base64,${pngRes.attachment.base64Data}` },
+      ]);
+      assert.deepEqual(recorded[2].input, [
+        { type: 'image', url: `data:image/jpeg;base64,${jpegRes.attachment.base64Data}` },
+      ]);
+    } finally {
+      client.dispose();
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ChatTimelineEntry, TaskRecord } from '../types.js';
+import { normalizeImageAttachmentMetadataList } from '../chat/imageAttachments.js';
 import { canonicalizeWorkspacePath } from './projectMemory.js';
 import { normalizeTaskRecords } from './taskHistory.js';
 
@@ -63,9 +64,21 @@ export class ChatSessionStore {
         ? s.activeTaskId.trim()
         : null;
     const timeline = Array.isArray(s.timeline)
-      ? (s.timeline.filter((e) => e && typeof e === 'object') as ChatTimelineEntry[]).slice(
-          -MAX_TIMELINE_ENTRIES_PER_SESSION
-        )
+      ? (s.timeline
+          .filter((e) => e && typeof e === 'object')
+          .map((e) => {
+            const rawEntry = e as Record<string, unknown>;
+            const safeAttachments = normalizeImageAttachmentMetadataList(rawEntry.attachments);
+            const cleaned: Record<string, unknown> = { ...rawEntry };
+            delete cleaned.base64Data;
+            delete cleaned.dataUrl;
+            if (safeAttachments) {
+              cleaned.attachments = safeAttachments;
+            } else {
+              delete cleaned.attachments;
+            }
+            return cleaned as unknown as ChatTimelineEntry;
+          })).slice(-MAX_TIMELINE_ENTRIES_PER_SESSION)
       : [];
     const pendingAstraSyncNotes = Array.isArray(s.pendingAstraSyncNotes)
       ? s.pendingAstraSyncNotes.filter((n): n is string => typeof n === 'string')
@@ -164,10 +177,21 @@ export class ChatSessionStore {
   }
 
   public upsert(session: SavedChatSession): void {
-    const trimmedTimeline =
+    const trimmedTimeline = (
       session.timeline.length > MAX_TIMELINE_ENTRIES_PER_SESSION
         ? session.timeline.slice(-MAX_TIMELINE_ENTRIES_PER_SESSION)
-        : session.timeline;
+        : session.timeline
+    ).map((entry) => {
+      const safeAttachments = normalizeImageAttachmentMetadataList(entry.attachments);
+      if (!safeAttachments && entry.attachments === undefined) return entry;
+      const copy: ChatTimelineEntry = { ...entry };
+      if (safeAttachments) {
+        copy.attachments = safeAttachments;
+      } else {
+        delete copy.attachments;
+      }
+      return copy;
+    });
     const normalizedTasks = normalizeTaskRecords(session.taskRecords);
     const activeTaskId =
       session.activeTaskId && normalizedTasks.some((r) => r.taskId === session.activeTaskId)

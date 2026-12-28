@@ -11,7 +11,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AgentBridge</title>
   <style>
@@ -818,6 +818,167 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       gap: 6px;
     }
 
+    .attach-img-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 26px;
+      min-width: 28px;
+      padding: 0 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: var(--card-bg);
+      color: var(--fg);
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .attach-img-btn:hover:not(:disabled) { background: rgba(128,128,128,0.22); }
+    .attach-img-btn:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+    }
+    .attach-img-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+    .attach-img-btn svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+      fill: currentColor;
+      flex-shrink: 0;
+    }
+
+    .composer-attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .composer-attach-card {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      max-width: 100%;
+      padding: 4px 6px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--card-bg);
+      font-size: 11px;
+    }
+
+    .composer-attach-thumb {
+      width: 38px;
+      height: 38px;
+      object-fit: cover;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: rgba(128,128,128,0.12);
+      flex-shrink: 0;
+    }
+
+    .composer-attach-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      max-width: 155px;
+      line-height: 1.3;
+    }
+
+    .composer-attach-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .composer-attach-meta {
+      font-size: 10px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .composer-attach-remove {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .composer-attach-remove:hover {
+      color: var(--high);
+      border-color: rgba(248, 81, 73, 0.4);
+      background: rgba(248, 81, 73, 0.1);
+    }
+    .composer-attach-remove:focus-visible {
+      outline: 1px solid var(--vscode-focusBorder, var(--accent));
+      outline-offset: 1px;
+    }
+
+    .composer-attach-error {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 8px;
+      border-radius: 5px;
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      background: rgba(248, 81, 73, 0.1);
+      color: var(--high);
+      font-size: 11px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .composer-attach-error-dismiss {
+      background: transparent;
+      border: none;
+      color: inherit;
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 13px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+
+    .composer-attach-status {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .msg-attachments {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 6px;
+    }
+
+    .msg-attachment-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(128,128,128,0.12);
+      font-size: 10.5px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .msg-attachment-meta {
+      color: var(--muted);
+      font-size: 10px;
+    }
+
     .voice-mic-btn {
       display: inline-flex;
       align-items: center;
@@ -1306,10 +1467,16 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       <div class="voice-actions" id="voiceActionsRow"></div>
     </div>
     <div class="voice-notice" id="voiceNotice" aria-live="polite"></div>
-    <textarea id="promptInput" placeholder="Ask Astra or request a feature / bugfix... (Ctrl+Enter to send)"></textarea>
+    <div class="composer-attach-error" id="composerAttachError" role="alert" style="display:none;"></div>
+    <div class="composer-attach-status" id="composerAttachStatus" aria-live="polite" style="display:none;"></div>
+    <div class="composer-attachments" id="composerAttachments" aria-label="Attached images" style="display:none;"></div>
+    <textarea id="promptInput" placeholder="Ask Astra or request a feature / bugfix... (Ctrl+Enter to send, Ctrl+V to paste JPEG/PNG)"></textarea>
     <div class="btn-row">
       <span style="font-size:10.5px; color:var(--muted);" id="wsLabel"></span>
       <div class="composer-actions">
+        <button type="button" class="attach-img-btn" id="attachImageBtn" aria-label="Attach JPEG or PNG images" title="Attach JPEG or PNG images (or paste with Ctrl+V / Cmd+V)">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3A1.5 1.5 0 0 0 1 4.5v7A1.5 1.5 0 0 0 2.5 13h11a1.5 1.5 0 0 0 1.5-1.5v-7A1.5 1.5 0 0 0 13.5 3h-11zM2 4.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 .5.5v5.09l-2.15-2.15a1.5 1.5 0 0 0-2.12 0L7.5 9.67l-.79-.79a1.5 1.5 0 0 0-2.12 0L2 11.47V4.5zm3 1a1 1 0 1 0 0 2 1 1 0 0 0 0-2z"/></svg>
+        </button>
         <button type="button" class="voice-mic-btn" id="voiceMicBtn" aria-label="Start local voice dictation" aria-pressed="false" title="Dictate locally with Whisper (Escape cancels)">
           <svg id="voiceMicIcon" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10.5a2.5 2.5 0 0 0 2.5-2.5V3.5a2.5 2.5 0 1 0-5 0V8A2.5 2.5 0 0 0 8 10.5zM6.5 3.5a1.5 1.5 0 0 1 3 0V8a1.5 1.5 0 0 1-3 0V3.5zm5 4.5a.5.5 0 0 0-1 0 2.5 2.5 0 0 1-5 0 .5.5 0 0 0-1 0 3.5 3.5 0 0 0 3 3.46V13.5H5.5a.5.5 0 0 0 0 1h5a.5.5 0 0 0 0-1H8.5v-2.04A3.5 3.5 0 0 0 11.5 8z"/></svg>
           <span id="voiceMicBtnLabel" style="display:none;">Stop</span>
@@ -1551,6 +1718,20 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     let voiceSetupPanelDismissed = false;
     let voiceUnavailablePanelOpen = false;
     let voiceNoticeTimer = null;
+
+    // Image attachment limits (mirrored & independently re-validated in the extension host)
+    const MAX_IMAGES_PER_MESSAGE = 4;
+    const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+    const MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024;
+    const MAX_IMAGE_DIMENSION = 4096;
+    const MAX_IMAGE_PIXELS = 4096 * 4096;
+    const BASE64_STRICT_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+    const IMAGE_EXT_RE = /\\.(jpe?g|png|gif|webp|bmp|svg|heic|heif|avif|tiff?)$/i;
+    const draftsBySession = new Map();
+    const pendingSendBySession = new Map();
+    let activeDraftSessionId = null;
+    let sendRequestSeq = 0;
+    let attachIdSeq = 0;
 
     // Per-session disclosure state keyed by sessionId -> Map<entryKey+kind, boolean>
     const disclosureStateBySession = new Map();
@@ -1984,6 +2165,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         Boolean(item.reviewSkipped),
         item.reviewSkipSource || '',
         item.reviewSkipReason || '',
+        Array.isArray(item.attachments) ? item.attachments : null,
       ]);
     }
 
@@ -2109,10 +2291,24 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         sessionId,
         entryId: rawEntryId,
       };
+      const hasMarkdownText = typeof item.markdown === 'string' && item.markdown.length > 0;
+      const attachmentsHtml = Array.isArray(item.attachments) && item.attachments.length > 0
+        ? '<div class="msg-attachments" aria-label="Sent image attachments">' +
+          item.attachments.map((att) => {
+            const fmt = att.mimeType === 'image/jpeg' ? 'JPEG' : 'PNG';
+            const meta = fmt + ' • ' + Number(att.width || 0) + '×' + Number(att.height || 0) + ' • ' + formatClientByteSize(Number(att.byteLength || 0));
+            return '<span class="msg-attachment-chip" title="' + escapeHtml(meta) + '">' +
+              '<span>📎 ' + escapeHtml(att.name || 'image') + '</span>' +
+              '<span class="msg-attachment-meta">' + escapeHtml(meta) + '</span>' +
+              '</span>';
+          }).join('') +
+          '</div>'
+        : '';
       return '<div class="' + cls + '" data-timeline-key="' + eidAttr + '">' +
         '<div class="msg-header"><span class="role-badge role-' + escapeHtml(item.role) + '">' + escapeHtml(roleLabel) + '</span>' +
         headerRight + '</div>' +
-        '<div class="md-body">' + renderMarkdown(item.markdown, mdOpts) + '</div>' +
+        (hasMarkdownText ? '<div class="md-body">' + renderMarkdown(item.markdown, mdOpts) + '</div>' : '') +
+        attachmentsHtml +
         footerHtml +
         '</div>';
     }
@@ -2483,12 +2679,445 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       });
     });
 
+    function formatClientByteSize(bytes) {
+      if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+      if (bytes < 1024) return Math.round(bytes) + ' B';
+      if (bytes < 1024 * 1024) return Math.round(bytes / 1024) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+    }
+
+    function getOrCreateDraft(sessionId) {
+      const sid = String(sessionId || '');
+      let d = draftsBySession.get(sid);
+      if (!d) {
+        d = { text: '', attachments: [], error: null, decodingCount: 0 };
+        draftsBySession.set(sid, d);
+      }
+      return d;
+    }
+
+    function getActiveDraft() {
+      return getOrCreateDraft(getCurrentSessionId());
+    }
+
+    function isHostBusy() {
+      const p = latestState?.orchestrator?.phase;
+      return Boolean(p && p !== 'idle' && p !== 'awaiting_intervention');
+    }
+
+    function updateSendButtonState() {
+      const sendBtn = document.getElementById('sendBtn');
+      if (!sendBtn) return;
+      const sid = getCurrentSessionId();
+      const draft = getOrCreateDraft(sid);
+      const pending = pendingSendBySession.has(sid);
+      sendBtn.disabled = isHostBusy() || draft.decodingCount > 0 || pending;
+    }
+
+    function renderComposerAttachments() {
+      const sid = getCurrentSessionId();
+      const draft = getOrCreateDraft(sid);
+      const errEl = document.getElementById('composerAttachError');
+      const statusEl = document.getElementById('composerAttachStatus');
+      const trayEl = document.getElementById('composerAttachments');
+
+      if (errEl) {
+        if (draft.error) {
+          errEl.style.display = 'flex';
+          errEl.innerHTML = '';
+          const span = document.createElement('span');
+          span.textContent = draft.error;
+          const dismissBtn = document.createElement('button');
+          dismissBtn.type = 'button';
+          dismissBtn.className = 'composer-attach-error-dismiss';
+          dismissBtn.setAttribute('aria-label', 'Dismiss attachment error');
+          dismissBtn.textContent = '×';
+          dismissBtn.addEventListener('click', () => {
+            draft.error = null;
+            renderComposerAttachments();
+          });
+          errEl.appendChild(span);
+          errEl.appendChild(dismissBtn);
+        } else {
+          errEl.style.display = 'none';
+          errEl.innerHTML = '';
+        }
+      }
+
+      if (statusEl) {
+        if (draft.decodingCount > 0) {
+          statusEl.style.display = 'block';
+          statusEl.textContent = draft.decodingCount === 1
+            ? 'Reading image…'
+            : 'Reading ' + draft.decodingCount + ' images…';
+        } else {
+          statusEl.style.display = 'none';
+          statusEl.textContent = '';
+        }
+      }
+
+      if (trayEl) {
+        trayEl.innerHTML = '';
+        if (draft.attachments.length === 0) {
+          trayEl.style.display = 'none';
+        } else {
+          trayEl.style.display = 'flex';
+          draft.attachments.forEach((att) => {
+            const safeMime = att.mimeType === 'image/jpeg' || att.mimeType === 'image/png' ? att.mimeType : '';
+            if (!safeMime || !BASE64_STRICT_RE.test(String(att.base64Data || ''))) return;
+
+            const card = document.createElement('div');
+            card.className = 'composer-attach-card';
+            card.setAttribute('data-attachment-id', att.id);
+
+            const img = document.createElement('img');
+            img.className = 'composer-attach-thumb';
+            img.setAttribute('src', 'data:' + safeMime + ';base64,' + att.base64Data);
+            img.setAttribute('alt', att.name || 'Attached image');
+
+            const info = document.createElement('div');
+            info.className = 'composer-attach-info';
+            const nameEl = document.createElement('span');
+            nameEl.className = 'composer-attach-name';
+            nameEl.textContent = att.name || 'image';
+            const metaEl = document.createElement('span');
+            metaEl.className = 'composer-attach-meta';
+            const fmt = safeMime === 'image/jpeg' ? 'JPEG' : 'PNG';
+            metaEl.textContent = fmt + ' • ' + Number(att.width || 0) + '×' + Number(att.height || 0) + ' • ' + formatClientByteSize(Number(att.byteLength || 0));
+            info.appendChild(nameEl);
+            info.appendChild(metaEl);
+
+            const removeBtn = document.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'composer-attach-remove';
+            removeBtn.setAttribute('aria-label', 'Remove ' + (att.name || 'image'));
+            removeBtn.setAttribute('title', 'Remove ' + (att.name || 'image'));
+            removeBtn.textContent = '×';
+            removeBtn.addEventListener('click', () => {
+              const current = getOrCreateDraft(sid);
+              current.attachments = current.attachments.filter((item) => item.id !== att.id);
+              if (current.attachments.length < MAX_IMAGES_PER_MESSAGE && current.error && current.error.includes('up to ' + MAX_IMAGES_PER_MESSAGE)) {
+                current.error = null;
+              }
+              renderComposerAttachments();
+            });
+
+            card.appendChild(img);
+            card.appendChild(info);
+            card.appendChild(removeBtn);
+            trayEl.appendChild(card);
+          });
+        }
+      }
+
+      updateSendButtonState();
+    }
+
+    function syncDraftToActiveSession(nextSessionId) {
+      const nextSid = String(nextSessionId || '');
+      const input = document.getElementById('promptInput');
+      if (activeDraftSessionId === null) {
+        activeDraftSessionId = nextSid;
+        // Migrate anything typed/pasted before first state message arrived
+        if (nextSid !== '' && draftsBySession.has('') && !draftsBySession.has(nextSid)) {
+          const initDraft = draftsBySession.get('');
+          draftsBySession.set(nextSid, initDraft);
+          draftsBySession.delete('');
+        } else if (input && input.value && !getOrCreateDraft(nextSid).text) {
+          getOrCreateDraft(nextSid).text = input.value;
+        }
+        renderComposerAttachments();
+        return;
+      }
+      if (activeDraftSessionId === nextSid) {
+        // Keep unsent text and attachments intact across same-session refreshes.
+        if (input) getOrCreateDraft(nextSid).text = input.value;
+        renderComposerAttachments();
+        return;
+      }
+      // Save outgoing session draft and swap to incoming session draft cleanly.
+      if (input) {
+        if (activeDraftSessionId === '' && !draftsBySession.has(nextSid)) {
+          const initDraft = getOrCreateDraft('');
+          initDraft.text = input.value;
+          draftsBySession.set(nextSid, initDraft);
+          draftsBySession.delete('');
+          activeDraftSessionId = nextSid;
+          renderComposerAttachments();
+          return;
+        }
+        getOrCreateDraft(activeDraftSessionId).text = input.value;
+      }
+      activeDraftSessionId = nextSid;
+      const incoming = getOrCreateDraft(nextSid);
+      if (input) {
+        input.value = incoming.text || '';
+      }
+      renderComposerAttachments();
+    }
+
+    function sanitizeClientFilename(rawName, mimeType) {
+      const ext = mimeType === 'image/jpeg' ? 'jpg' : 'png';
+      const fallback = 'pasted-image.' + ext;
+      if (typeof rawName !== 'string') return fallback;
+      const base = rawName.replace(/[\\u0000-\\u001f\\u007f]/g, '').split(/[\\\\/]/).pop() || '';
+      const safe = base.replace(/[<>:"|?*]/g, '_').slice(0, 120).trim();
+      return safe || fallback;
+    }
+
+    function base64ToUint8Array(base64) {
+      const bin = atob(base64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function detectClientImageMeta(bytes) {
+      if (!bytes || bytes.length === 0) return { ok: false, error: 'Image file is empty.' };
+      if (bytes.length > MAX_IMAGE_BYTES) {
+        return { ok: false, error: 'Image exceeds the maximum allowed size of ' + formatClientByteSize(MAX_IMAGE_BYTES) + ' per image.' };
+      }
+      // PNG
+      if (bytes.length >= 33 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
+        const isIhdr = bytes[12] === 0x49 && bytes[13] === 0x48 && bytes[14] === 0x44 && bytes[15] === 0x52;
+        if (!isIhdr) return { ok: false, error: 'PNG file is missing a valid IHDR header.' };
+        const width = (((bytes[16] << 24) >>> 0) + ((bytes[17] << 16) >>> 0) + ((bytes[18] << 8) >>> 0) + bytes[19]);
+        const height = (((bytes[20] << 24) >>> 0) + ((bytes[21] << 16) >>> 0) + ((bytes[22] << 8) >>> 0) + bytes[23]);
+        if (width < 1 || height < 1) return { ok: false, error: 'Image has invalid or zero dimensions.' };
+        if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) {
+          return { ok: false, error: 'Image dimensions (' + width + '×' + height + ') exceed the maximum allowed ' + MAX_IMAGE_DIMENSION + '×' + MAX_IMAGE_DIMENSION + ' pixels.' };
+        }
+        return { ok: true, mimeType: 'image/png', width, height };
+      }
+      // JPEG
+      if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+        const sofMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
+        let off = 2;
+        let segs = 0;
+        while (off < bytes.length && segs < 10000) {
+          if (bytes[off] !== 0xff) break;
+          while (off < bytes.length && bytes[off] === 0xff) off++;
+          if (off >= bytes.length) break;
+          const marker = bytes[off++];
+          if (marker === 0x00 || marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+          if (marker === 0xd9 || marker === 0xda) break;
+          if (off + 2 > bytes.length) break;
+          const segLen = (bytes[off] << 8) | bytes[off + 1];
+          if (segLen < 2 || off + segLen > bytes.length) break;
+          if (sofMarkers.has(marker) && segLen >= 8) {
+            const height = (bytes[off + 3] << 8) | bytes[off + 4];
+            const width = (bytes[off + 5] << 8) | bytes[off + 6];
+            if (width < 1 || height < 1) return { ok: false, error: 'Image has invalid or zero dimensions.' };
+            if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) {
+              return { ok: false, error: 'Image dimensions (' + width + '×' + height + ') exceed the maximum allowed ' + MAX_IMAGE_DIMENSION + '×' + MAX_IMAGE_DIMENSION + ' pixels.' };
+            }
+            return { ok: true, mimeType: 'image/jpeg', width, height };
+          }
+          off += segLen;
+          segs++;
+        }
+        return { ok: false, error: 'JPEG file is missing valid frame dimension metadata.' };
+      }
+      return { ok: false, error: 'Unsupported or corrupted file. Only valid JPEG and PNG images are supported.' };
+    }
+
+    function normalizeClientMime(raw) {
+      const lower = String(raw || '').trim().toLowerCase();
+      if (lower === 'image/jpg' || lower === 'image/pjpeg') return 'image/jpeg';
+      return lower;
+    }
+
+    function readAndAttachClipboardFile(file, targetSid) {
+      const draft = getOrCreateDraft(targetSid);
+      const rawType = normalizeClientMime(file && file.type);
+      const fileName = file && typeof file.name === 'string' ? file.name : '';
+
+      if (rawType && rawType !== 'image/jpeg' && rawType !== 'image/png') {
+        const pretty = rawType.replace(/^image\\//, '').toUpperCase();
+        draft.error = 'Unsupported image format (' + pretty + '). Only JPEG and PNG images are supported.';
+        if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+        return;
+      }
+      if (!rawType && fileName && /\\.(gif|webp|bmp|svg|heic|heif|avif|tiff?)$/i.test(fileName)) {
+        const ext = (fileName.match(/\\.([^.]+)$/) || ['', 'unknown'])[1].toUpperCase();
+        draft.error = 'Unsupported image format (' + ext + '). Only JPEG and PNG images are supported.';
+        if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+        return;
+      }
+      if (draft.attachments.length + draft.decodingCount >= MAX_IMAGES_PER_MESSAGE) {
+        draft.error = 'You can attach up to ' + MAX_IMAGES_PER_MESSAGE + ' images per message.';
+        if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+        return;
+      }
+      if (typeof file.size === 'number' && file.size > MAX_IMAGE_BYTES) {
+        draft.error = (fileName || 'Image') + ' (' + formatClientByteSize(file.size) + ') exceeds the maximum allowed ' + formatClientByteSize(MAX_IMAGE_BYTES) + ' per image.';
+        if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+        return;
+      }
+
+      draft.decodingCount += 1;
+      if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+
+      const finish = () => {
+        draft.decodingCount = Math.max(0, draft.decodingCount - 1);
+        if (targetSid === getCurrentSessionId()) renderComposerAttachments();
+      };
+
+      try {
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const result = typeof reader.result === 'string' ? reader.result : '';
+            const commaIdx = result.indexOf(',');
+            const base64Data = commaIdx >= 0 ? result.slice(commaIdx + 1) : '';
+            if (!base64Data || !BASE64_STRICT_RE.test(base64Data)) {
+              draft.error = 'Failed to read pasted image data.';
+              return;
+            }
+            const bytes = base64ToUint8Array(base64Data);
+            const meta = detectClientImageMeta(bytes);
+            if (!meta.ok) {
+              draft.error = meta.error;
+              return;
+            }
+            if (rawType && rawType !== meta.mimeType) {
+              draft.error = 'Image content (' + meta.mimeType + ') does not match declared type (' + rawType + '). Only JPEG and PNG images are supported.';
+              return;
+            }
+            if (draft.attachments.length >= MAX_IMAGES_PER_MESSAGE) {
+              draft.error = 'You can attach up to ' + MAX_IMAGES_PER_MESSAGE + ' images per message.';
+              return;
+            }
+            const totalBytes = draft.attachments.reduce((sum, a) => sum + Number(a.byteLength || 0), 0);
+            if (totalBytes + bytes.length > MAX_TOTAL_IMAGE_BYTES) {
+              draft.error = 'Combined image size exceeds the maximum allowed ' + formatClientByteSize(MAX_TOTAL_IMAGE_BYTES) + ' per message.';
+              return;
+            }
+            draft.attachments.push({
+              id: 'img-' + (++attachIdSeq) + '-' + Date.now(),
+              name: sanitizeClientFilename(fileName, meta.mimeType),
+              mimeType: meta.mimeType,
+              byteLength: bytes.length,
+              width: meta.width,
+              height: meta.height,
+              base64Data,
+            });
+            draft.error = null;
+          } catch {
+            draft.error = 'Failed to decode pasted image.';
+          } finally {
+            finish();
+          }
+        };
+        reader.onerror = () => {
+          draft.error = 'Failed to read pasted image from clipboard.';
+          finish();
+        };
+        reader.readAsDataURL(file);
+      } catch {
+        draft.error = 'Clipboard image reading is unavailable in this webview.';
+        finish();
+      }
+    }
+
+    function collectClipboardImageFiles(clipboardData) {
+      if (!clipboardData) return [];
+      const found = [];
+      const items = clipboardData.items;
+      if (items && items.length > 0) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item && item.kind === 'file') {
+            const f = typeof item.getAsFile === 'function' ? item.getAsFile() : null;
+            if (f) {
+              const t = normalizeClientMime(item.type || f.type);
+              const name = String(f.name || '');
+              if (t.startsWith('image/') || IMAGE_EXT_RE.test(name)) {
+                found.push(f);
+              }
+            }
+          }
+        }
+      }
+      if (found.length === 0 && clipboardData.files && clipboardData.files.length > 0) {
+        for (let i = 0; i < clipboardData.files.length; i++) {
+          const f = clipboardData.files[i];
+          if (!f) continue;
+          const t = normalizeClientMime(f.type);
+          const name = String(f.name || '');
+          if (t.startsWith('image/') || IMAGE_EXT_RE.test(name)) {
+            found.push(f);
+          }
+        }
+      }
+      return found;
+    }
+
+    const promptInputEl = document.getElementById('promptInput');
+    if (promptInputEl) {
+      promptInputEl.addEventListener('input', () => {
+        getActiveDraft().text = promptInputEl.value;
+      });
+    }
+
+    const mainComposerEl = document.getElementById('mainComposer');
+    if (mainComposerEl) {
+      mainComposerEl.addEventListener('paste', (e) => {
+        const files = collectClipboardImageFiles(e && e.clipboardData);
+        if (files.length === 0) return; // Preserve normal text paste untouched
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
+        const targetSid = getCurrentSessionId();
+        files.forEach((f) => readAndAttachClipboardFile(f, targetSid));
+      });
+    }
+
+    const attachImgBtnEl = document.getElementById('attachImageBtn');
+    if (attachImgBtnEl) {
+      attachImgBtnEl.addEventListener('click', () => {
+        const sid = getCurrentSessionId();
+        const draft = getOrCreateDraft(sid);
+        const existingBytes = draft.attachments.reduce((sum, a) => sum + Number(a.byteLength || 0), 0);
+        vscode.postMessage({
+          type: 'pickImages',
+          sessionId: sid,
+          existingCount: draft.attachments.length,
+          existingBytes,
+        });
+      });
+    }
+
     document.getElementById('sendBtn').addEventListener('click', () => {
       const input = document.getElementById('promptInput');
-      const text = input.value.trim();
-      if (!text) return;
-      input.value = '';
-      vscode.postMessage({ type: 'sendPrompt', text });
+      const sid = getCurrentSessionId();
+      const draft = getOrCreateDraft(sid);
+      if (isHostBusy() || draft.decodingCount > 0 || pendingSendBySession.has(sid)) return;
+      const rawText = input ? input.value : '';
+      const text = rawText.trim();
+      if (!text && draft.attachments.length === 0) return;
+
+      draft.text = rawText;
+      const requestId = 'send-' + (++sendRequestSeq) + '-' + Date.now();
+      const outgoingAttachments = draft.attachments.map((att) => ({
+        id: att.id,
+        name: att.name,
+        mimeType: att.mimeType,
+        base64Data: att.base64Data,
+      }));
+      pendingSendBySession.set(sid, {
+        requestId,
+        textSnapshot: rawText,
+        attachmentIds: new Set(outgoingAttachments.map((a) => a.id)),
+      });
+      draft.error = null;
+      renderComposerAttachments();
+
+      vscode.postMessage({
+        type: 'sendPrompt',
+        requestId,
+        sessionId: sid,
+        text,
+        ...(outgoingAttachments.length > 0 ? { attachments: outgoingAttachments } : {}),
+      });
     });
 
     document.getElementById('promptInput').addEventListener('keydown', (e) => {
@@ -3205,13 +3834,14 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         const timeParts = ['Next check: ' + formatShortDateTime(w.nextRetryAtIso)];
         if (w.resetsAtIso) timeParts.push('Provider reset: ' + formatShortDateTime(w.resetsAtIso));
         if (w.affectedPools && w.affectedPools.length) timeParts.push('Pools: ' + w.affectedPools.join(', '));
+        if (w.attachmentCount && w.attachmentCount > 0) timeParts.push(w.attachmentCount + ' image(s) retained for retry');
         document.getElementById('quotaWaitTimes').textContent = timeParts.join(' • ');
       }
 
       const busy = orchestrator.phase !== 'idle' && orchestrator.phase !== 'awaiting_intervention';
       document.getElementById('statusBanner').classList.toggle('visible', busy && !isWaitingQuota);
       document.getElementById('statusText').textContent = orchestrator.liveActivity || orchestrator.phase;
-      document.getElementById('sendBtn').disabled = busy;
+      updateSendButtonState();
 
       renderTimeline(orchestrator);
 
@@ -3437,6 +4067,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
             if (!p) return;
             document.querySelector('.tab-btn[data-tab="chat"]').click();
             document.getElementById('promptInput').value = p.userPrompt;
+            getActiveDraft().text = p.userPrompt;
             document.getElementById('promptInput').focus();
           });
         });
@@ -3743,12 +4374,74 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       if (!msg) return;
       if (msg.type === 'state') {
         latestState = msg;
-        if (voiceDraftAnchor && voiceDraftAnchor.sessionId !== getCurrentSessionId()) {
+        const activeSid = getCurrentSessionId();
+        if (voiceDraftAnchor && voiceDraftAnchor.sessionId !== activeSid) {
           voiceDraftAnchor = null;
         }
+        syncDraftToActiveSession(activeSid);
         renderState();
         renderSessionsList();
         renderPromptsAndMemory();
+      } else if (msg.type === 'sendPromptResult') {
+        const sid = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+        const pending = pendingSendBySession.get(sid);
+        if (!pending || pending.requestId !== msg.requestId) return;
+        pendingSendBySession.delete(sid);
+        const draft = getOrCreateDraft(sid);
+        const isCurrent = sid === getCurrentSessionId();
+        if (msg.ok === true) {
+          draft.attachments = draft.attachments.filter((att) => !pending.attachmentIds.has(att.id));
+          draft.error = null;
+          if (draft.text === pending.textSnapshot) {
+            draft.text = '';
+          }
+          if (isCurrent) {
+            const input = document.getElementById('promptInput');
+            if (input && input.value === pending.textSnapshot) {
+              input.value = '';
+            }
+          }
+        } else {
+          draft.error = typeof msg.error === 'string' && msg.error.trim()
+            ? msg.error.trim()
+            : 'Failed to send message. Your draft and attachments were kept.';
+        }
+        if (isCurrent) {
+          renderComposerAttachments();
+        }
+      } else if (msg.type === 'imagesPicked') {
+        const targetSid = typeof msg.sessionId === 'string' ? msg.sessionId : '';
+        if (targetSid !== getCurrentSessionId()) return;
+        const draft = getOrCreateDraft(targetSid);
+        const errs = Array.isArray(msg.errors) ? msg.errors.filter((x) => typeof x === 'string' && x.trim()) : [];
+        const picked = Array.isArray(msg.attachments) ? msg.attachments : [];
+        let totalBytes = draft.attachments.reduce((sum, a) => sum + Number(a.byteLength || 0), 0);
+        for (const att of picked) {
+          if (!att || (att.mimeType !== 'image/jpeg' && att.mimeType !== 'image/png')) continue;
+          if (!BASE64_STRICT_RE.test(String(att.base64Data || ''))) continue;
+          if (draft.attachments.length >= MAX_IMAGES_PER_MESSAGE) {
+            errs.push('You can attach up to ' + MAX_IMAGES_PER_MESSAGE + ' images per message.');
+            break;
+          }
+          const size = Number(att.byteLength || 0);
+          if (size <= 0 || size > MAX_IMAGE_BYTES) continue;
+          if (totalBytes + size > MAX_TOTAL_IMAGE_BYTES) {
+            errs.push('Combined image size exceeds the maximum allowed ' + formatClientByteSize(MAX_TOTAL_IMAGE_BYTES) + ' per message.');
+            break;
+          }
+          draft.attachments.push({
+            id: typeof att.id === 'string' && att.id ? att.id : 'img-' + (++attachIdSeq) + '-' + Date.now(),
+            name: sanitizeClientFilename(att.name, att.mimeType),
+            mimeType: att.mimeType,
+            byteLength: size,
+            width: Number(att.width || 0),
+            height: Number(att.height || 0),
+            base64Data: att.base64Data,
+          });
+          totalBytes += size;
+        }
+        draft.error = errs.length > 0 ? errs.join(' ') : null;
+        renderComposerAttachments();
       } else if (msg.type === 'telemetry') {
         latestTelemetry = msg.summary;
         renderTelemetry();
@@ -3798,6 +4491,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
           }
           const next = insertDictatedText(currentVal, start, end, tr.text);
           input.value = next.value;
+          getOrCreateDraft(activeSid).text = next.value;
           if (typeof input.focus === 'function') input.focus();
           if (typeof input.setSelectionRange === 'function') {
             input.setSelectionRange(next.caret, next.caret);

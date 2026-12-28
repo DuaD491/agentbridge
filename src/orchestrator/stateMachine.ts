@@ -11,6 +11,14 @@ import {
   type WorkspaceSnapshot,
 } from '../drivers/gitSnapshot.js';
 import type { TelemetryStore } from '../telemetry/store.js';
+import {
+  buildImageTurnPromptNote,
+  formatAttachmentSummaryLine,
+  isCodexModelImageCapable,
+  redactImageDataUrls,
+  toImageAttachmentMetadata,
+  validateIncomingImageAttachments,
+} from '../chat/imageAttachments.js';
 import type {
   ActiveTaskContext,
   AstraDelegation,
@@ -22,6 +30,7 @@ import type {
   EffectiveReviewDecision,
   GitWorkspaceDelta,
   HeliumRunResult,
+  ImageAttachmentMetadata,
   InterventionTarget,
   LiveQuotaSnapshot,
   OrchestratorPhase,
@@ -39,6 +48,7 @@ import type {
   ReviewerStrategy,
   SolVerdictOutput,
   TaskRecord,
+  TransientImageAttachment,
   UsageJournalRecord,
   UsagePolicyThresholds,
   UsageTurnOutcome,
@@ -133,6 +143,7 @@ export interface ICodexDriver {
   runTurn<T = string>(opts: {
     threadId: string;
     text: string;
+    images?: TransientImageAttachment[];
     model?: string;
     effort?: ReasoningEffort;
     cwd?: string;
@@ -216,6 +227,7 @@ type PendingStageResume =
       stage: 'astra_planning';
       waitState: QuotaWaitState;
       userText: string;
+      images?: TransientImageAttachment[];
       drainedNotes: string[];
       effectiveWorkspace: string;
       lastReason: string;
@@ -227,6 +239,7 @@ type PendingStageResume =
       waitState: QuotaWaitState;
       taskId: string;
       userNote: string;
+      images?: TransientImageAttachment[];
       lastReason: string;
       incompatiblePools?: QuotaPoolId[];
       incompatibleModels?: string[];
@@ -476,16 +489,29 @@ export class AgentBridgeOrchestrator extends EventEmitter {
   }
 
   private pushTimeline(entry: Omit<ChatTimelineEntry, 'id' | 'timestamp'>): ChatTimelineEntry {
+    const safeAttachments: ImageAttachmentMetadata[] | undefined =
+      Array.isArray(entry.attachments) && entry.attachments.length > 0
+        ? entry.attachments.map(toImageAttachmentMetadata)
+        : undefined;
     const full: ChatTimelineEntry = {
       id: crypto.randomUUID(),
       timestamp: new Date().toISOString(),
       ...entry,
+      ...(safeAttachments ? { attachments: safeAttachments } : {}),
     };
+    if (!safeAttachments) {
+      delete full.attachments;
+    }
     this.timeline.push(full);
     if (entry.role === 'user' && this.sessionTitle === 'New Chat') {
       const cleaned = entry.markdown.replace(/\s+/g, ' ').trim();
       if (cleaned) {
         this.sessionTitle = cleaned.length > 64 ? `${cleaned.slice(0, 61)}...` : cleaned;
+      } else if (safeAttachments && safeAttachments.length > 0) {
+        this.sessionTitle =
+          safeAttachments.length === 1
+            ? `Image: ${safeAttachments[0].name}`.slice(0, 64)
+            : `${safeAttachments.length} images`;
       }
     }
     this.persistCurrentSession();
@@ -845,6 +871,15 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
   private clearQuotaWait(): void {
     this.clearQuotaWaitTimer();
+    if (
+      this.pendingResume &&
+      (this.pendingResume.stage === 'astra_planning' ||
+        this.pendingResume.stage === 'astra_escalation') &&
+      Array.isArray(this.pendingResume.images)
+    ) {
+      this.pendingResume.images.length = 0;
+      delete this.pendingResume.images;
+    }
     this.quotaWait = null;
     this.pendingResume = null;
   }
@@ -1219,7 +1254,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
   private getStagePools(
     stage: QuotaWaitStage,
-    excludedPools: QuotaPoolId[] = []
+    excludedPools: QuotaPoolId[] = [],
+    hasImages = false
   ): QuotaPoolId[] {
     const cfg = this.getConfig();
     const agyModels = this.getDiscoveredModels().heliumModels;
@@ -1241,7 +1277,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       if (!excluded.has('codex')) {
         pools.push('codex');
       }
-      if (this.helium.runReview) {
+      // Antigravity CLI fallback planner is text-only; never list it as eligible for image turns.
+      if (!hasImages && this.helium.runReview) {
         for (const m of agyModels.filter(
           (x) => x.provider === 'antigravity' && !isAboveHighModelVariant(x)
         )) {
@@ -1352,8 +1389,15 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       params.pending.stage === 'astra_planning' || params.pending.stage === 'astra_escalation'
         ? (params.pending.incompatiblePools ?? [])
         : [];
+    const pendingImages =
+      params.pending.stage === 'astra_planning' || params.pending.stage === 'astra_escalation'
+        ? params.pending.images
+        : undefined;
+    const hasImages = Boolean(pendingImages && pendingImages.length > 0);
     // Always schedule across ALL compatible pools for this stage, including any skipped pre-dispatch.
-    const compatiblePools = [...new Set(this.getStagePools(params.pending.stage, incompatiblePools))];
+    const compatiblePools = [
+      ...new Set(this.getStagePools(params.pending.stage, incompatiblePools, hasImages)),
+    ];
     const priorAttempt =
       params.previousAttemptCount ??
       (this.pendingResume && this.pendingResume.stage === params.pending.stage
@@ -1379,6 +1423,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       sessionId: params.runCtx.sessionId,
       workspacePath: params.runCtx.workspacePath,
       taskId: params.taskId,
+      ...(hasImages ? { attachmentCount: pendingImages!.length } : {}),
     };
 
     this.quotaWait = waitState;
@@ -1418,7 +1463,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     stage: QuotaWaitStage,
     snapshot: LiveQuotaSnapshot | null,
     incompatiblePools: QuotaPoolId[] = [],
-    incompatibleModels: string[] = []
+    incompatibleModels: string[] = [],
+    hasImages = false
   ): boolean {
     if (!this.usageManager) return true;
     const nowMs = this.now();
@@ -1442,7 +1488,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       if (!this.usageManager.isPoolConfirmedExhausted('codex', snapshot, nowMs)) {
         return true;
       }
-      if (this.helium.runReview) {
+      // Antigravity CLI fallback planner cannot accept image attachments.
+      if (!hasImages && this.helium.runReview) {
         const alt = this.usageManager.findAlternativePlanningModel({
           requestedEffort: cfg.astraEffort,
           discoveredModels: this.getDiscoveredModels().heliumModels,
@@ -1522,10 +1569,23 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         savedPending.stage === 'astra_planning' || savedPending.stage === 'astra_escalation'
           ? (savedPending.incompatibleModels ?? [])
           : [];
+      const savedHasImages =
+        (savedPending.stage === 'astra_planning' || savedPending.stage === 'astra_escalation') &&
+        Boolean(savedPending.images && savedPending.images.length > 0);
 
-      if (!this.isStageEligibleNow(savedPending.stage, snap, incompatiblePools, incompatibleModels)) {
+      if (
+        !this.isStageEligibleNow(
+          savedPending.stage,
+          snap,
+          incompatiblePools,
+          incompatibleModels,
+          savedHasImages
+        )
+      ) {
         // Still blocked or exhausted -> recompute compatible pools on refresh, bump attempt & reschedule
-        const refreshedPools = [...new Set(this.getStagePools(savedPending.stage, incompatiblePools))];
+        const refreshedPools = [
+          ...new Set(this.getStagePools(savedPending.stage, incompatiblePools, savedHasImages)),
+        ];
         const nextAttempt = savedPending.waitState.attemptCount + 1;
         const sched = this.computeWaitSchedule(
           refreshedPools,
@@ -1557,8 +1617,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         return;
       }
 
-      // Eligible now! Clear wait state and resume JUST the interrupted stage while carrying retry history.
+      // Eligible now! Preserve transient images locally before clearing wait state.
       const carryAttemptCount = savedPending.waitState.attemptCount;
+      const carryImages =
+        (savedPending.stage === 'astra_planning' || savedPending.stage === 'astra_escalation') &&
+        Array.isArray(savedPending.images) &&
+        savedPending.images.length > 0
+          ? [...savedPending.images]
+          : undefined;
       this.clearQuotaWait();
       const abortController = new AbortController();
       this.abortController = abortController;
@@ -1580,6 +1646,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         await this.executeAstraPlanningStage({
           runCtx,
           userText: savedPending.userText,
+          images: carryImages,
           drainedNotes: savedPending.drainedNotes,
           effectiveWorkspace: savedPending.effectiveWorkspace,
           previousAttemptCount: carryAttemptCount,
@@ -1664,6 +1731,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     stage: 'astra_planning' | 'astra_escalation';
     workspacePath: string;
     composedInput: string;
+    images?: TransientImageAttachment[];
     requestedEffort: ReasoningEffort;
     buildFallbackPrompt: () => string;
     taskId: string | null;
@@ -1683,6 +1751,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     throttledReason: string | null;
   } | null> {
     const cfg = this.getConfig();
+    const hasImages = Array.isArray(params.images) && params.images.length > 0;
     const cappedRequestedEffort = clampAstraEffort(params.requestedEffort);
     const incompatiblePools = new Set<QuotaPoolId>(params.incompatiblePools || []);
     const incompatibleModels = new Set<string>(params.incompatibleModels || []);
@@ -1698,7 +1767,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
     if (!codexExhausted) {
       const discoveredCodexModels = this.getDiscoveredModels().codexModels;
-      const planDecision = this.usageManager
+      let planDecision = this.usageManager
         ? this.usageManager.resolveAstraPlanTarget({
             primaryModel: cfg.astraModel,
             primaryEffort: params.requestedEffort,
@@ -1727,6 +1796,29 @@ export class AgentBridgeOrchestrator extends EventEmitter {
               ? `Capped Astra effort from ${params.requestedEffort} to high (maximum allowed).`
               : null,
           };
+
+      if (hasImages && !isCodexModelImageCapable(planDecision.modelId, discoveredCodexModels)) {
+        // Never silently drop images when the selected throttle planner is text-only.
+        if (
+          planDecision.usedAlternateModel &&
+          isCodexModelImageCapable(cfg.astraModel, discoveredCodexModels)
+        ) {
+          planDecision = {
+            ...planDecision,
+            modelId: cfg.astraModel,
+            displayLabel: cfg.astraModel,
+            effort: cappedRequestedEffort,
+            usedAlternateModel: false,
+            fallbackToPrimaryLow: false,
+            reason: `Throttle planner "${planDecision.modelId}" does not support image inputs — using image-capable primary "${cfg.astraModel}" (${cappedRequestedEffort}) for this turn.`,
+          };
+        } else {
+          throw new Error(
+            `Selected Codex planner "${planDecision.modelId}" does not support image inputs. Choose an image-capable Astra model in Routing settings or remove the attached image(s).`
+          );
+        }
+      }
+
       attemptedPools.add('codex');
       attemptedModels.add(planDecision.modelId);
 
@@ -1783,6 +1875,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             return this.codex.runTurn<AstraTurnOutput>({
               threadId,
               text,
+              ...(hasImages ? { images: params.images } : {}),
               model: planDecision.modelId,
               effort: planDecision.effort,
               cwd: params.workspacePath,
@@ -1831,6 +1924,17 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     }
 
     // 2. Try equivalent read-only structured planning route via Antigravity (only if supported & preserves contract)
+    // Antigravity CLI fallback planner is text-only: never silently drop attached images.
+    if (hasImages) {
+      const waitReason =
+        `${lastReason} Antigravity fallback cannot receive image attachments, so AgentBridge is waiting for Codex quota while keeping your ` +
+        `${params.images!.length} attached image${params.images!.length === 1 ? '' : 's'} in memory for retry.`;
+      if (this.isRunActive(params.runCtx)) {
+        params.onWait(waitReason, snapshot, [...incompatiblePools], [...incompatibleModels]);
+      }
+      return null;
+    }
+
     while (this.helium.runReview && this.usageManager) {
       if (!this.isRunActive(params.runCtx)) return null;
       const alt = this.usageManager.findAlternativePlanningModel({
@@ -1993,6 +2097,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
   private async executeAstraPlanningStage(params: {
     runCtx: RunContext;
     userText: string;
+    images?: TransientImageAttachment[];
     drainedNotes: string[];
     effectiveWorkspace: string;
     previousAttemptCount?: number;
@@ -2002,6 +2107,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     const { runCtx } = params;
     if (!this.isRunActive(runCtx)) return;
     const cfg = this.getConfig();
+    const hasImages = Array.isArray(params.images) && params.images.length > 0;
+    const imageMeta = hasImages ? params.images!.map(toImageAttachmentMetadata) : [];
+    const promptSummaryForTask =
+      params.userText ||
+      (imageMeta.length > 0
+        ? `[Attached ${imageMeta.length} image${imageMeta.length === 1 ? '' : 's'}: ${formatAttachmentSummaryLine(imageMeta)}]`
+        : '');
+
     const prefixParts: string[] = [];
     if (params.drainedNotes.length > 0) {
       prefixParts.push(
@@ -2021,7 +2134,13 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         ? `[AgentBridge Reviewer Preference] Configured reviewer thinking effort is "${cfg.reviewerEffort}" (overrides sol_verification.effort; user controls this in settings).`
         : `[AgentBridge Reviewer Preference] Independent review pass is currently disabled in settings (configured reviewer thinking effort preference remains "${cfg.reviewerEffort}").`
     );
-    const composedInput = `${prefixParts.join('\n\n')}\n\n[New User Message]\n${params.userText}`;
+    if (imageMeta.length > 0) {
+      prefixParts.push(buildImageTurnPromptNote(imageMeta));
+    }
+    const userSection = params.userText
+      ? `[New User Message]\n${params.userText}`
+      : `[New User Message]\n(No caption text — analyze the attached image${imageMeta.length === 1 ? '' : 's'} and respond accordingly.)`;
+    const composedInput = `${prefixParts.join('\n\n')}\n\n${userSection}`;
 
     const recap = this.buildRecoveredRecap(true);
     const astraAttempt = await this.runAstraWithFailover({
@@ -2029,6 +2148,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       stage: 'astra_planning',
       workspacePath: params.effectiveWorkspace,
       composedInput,
+      images: hasImages ? params.images : undefined,
       requestedEffort: cfg.astraEffort,
       taskId: null,
       incompatiblePools: params.incompatiblePools,
@@ -2045,6 +2165,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           pending: {
             stage: 'astra_planning',
             userText: params.userText,
+            ...(hasImages ? { images: [...params.images!] } : {}),
             drainedNotes: params.drainedNotes,
             effectiveWorkspace: params.effectiveWorkspace,
             lastReason: reason,
@@ -2125,7 +2246,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       taskId,
       sessionId: runCtx.sessionId,
       workspacePath: params.effectiveWorkspace,
-      userPrompt: params.userText,
+      userPrompt: promptSummaryForTask,
       delegation,
       solEffortRequested: cfg.reviewerEffort,
     });
@@ -2159,7 +2280,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       createTaskRecord({
         taskId,
         workspacePath: params.effectiveWorkspace,
-        originalUserPrompt: params.userText,
+        originalUserPrompt: promptSummaryForTask,
         delegation,
         reviewDecision,
       })
@@ -2170,7 +2291,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.activeTask = {
       taskId,
       workspacePath: params.effectiveWorkspace,
-      originalUserPrompt: params.userText,
+      originalUserPrompt: promptSummaryForTask,
       delegation,
       reviewDecision,
       heliumConversationId: null,
@@ -2189,13 +2310,57 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     await this.executeHeliumAndReviewCycle(runCtx, this.activeTask);
   }
 
-  public async handleUserPrompt(userText: string, workspacePath: string): Promise<void> {
+  public async handleUserPrompt(
+    userText: string,
+    workspacePath: string,
+    options?: {
+      images?: TransientImageAttachment[];
+      onAccepted?: () => void;
+    }
+  ): Promise<void> {
     const trimmed = userText.trim();
-    if (!trimmed) return;
+    const imgValidation = validateIncomingImageAttachments(options?.images);
+    if (!imgValidation.ok) {
+      throw new Error(imgValidation.error);
+    }
+    const validatedImages = imgValidation.attachments;
+    const hasImages = validatedImages.length > 0;
+    if (!trimmed && !hasImages) return;
     if (this.phase !== 'idle' && this.phase !== 'awaiting_intervention') {
       throw new Error(
         `AgentBridge is currently busy (${this.phase}). Cancel or wait before sending a new prompt.`
       );
+    }
+
+    if (hasImages) {
+      const cfg = this.getConfig();
+      const discoveredCodex = this.getDiscoveredModels().codexModels;
+      const primaryCapable = isCodexModelImageCapable(cfg.astraModel, discoveredCodex);
+      if (!primaryCapable) {
+        const cachedQuota = this.usageManager?.getCachedSnapshot() ?? null;
+        const reserveDecision = this.usageManager
+          ? this.usageManager.resolveAstraPlanTarget({
+              primaryModel: cfg.astraModel,
+              primaryEffort: cfg.astraEffort,
+              throttleMode: cfg.astraThrottleMode,
+              throttleModel: cfg.astraThrottleModel,
+              throttleEffort: cfg.astraThrottleEffort,
+              snapshot: cachedQuota,
+              thresholds: cfg.thresholds,
+              discoveredCodexModels: discoveredCodex,
+            })
+          : null;
+        const throttleCapable = Boolean(
+          reserveDecision &&
+            reserveDecision.usedAlternateModel &&
+            isCodexModelImageCapable(reserveDecision.modelId, discoveredCodex)
+        );
+        if (!throttleCapable) {
+          throw new Error(
+            `The selected Codex Astra model ("${cfg.astraModel}") does not support image inputs. Select an image-capable model in Routing settings or remove the attached image(s).`
+          );
+        }
+      }
     }
 
     // Reserve run ownership SYNCHRONOUSLY before the very first await so session switches
@@ -2227,13 +2392,16 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       this.emit('clearDiagnostics');
     }
 
-    // Push user message and transition out of idle synchronously before any await.
+    // Push user message (metadata only for attachments!) and transition out of idle synchronously before any await.
+    const imageMeta = hasImages ? validatedImages.map(toImageAttachmentMetadata) : undefined;
     this.pushTimeline({
       role: 'user',
       kind: 'message',
       markdown: trimmed,
+      ...(imageMeta ? { attachments: imageMeta } : {}),
     });
     this.setPhase('astra_planning', 'Checking live quotas...');
+    options?.onAccepted?.();
 
     // Keep unsent sync notes durable on disk until a real Codex Astra turn consumes them.
     const notesToSend = [...this.pendingAstraSyncNotes];
@@ -2264,13 +2432,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       await this.executeAstraPlanningStage({
         runCtx,
         userText: trimmed,
+        ...(hasImages ? { images: validatedImages } : {}),
         drainedNotes: notesToSend,
         effectiveWorkspace,
       });
     } catch (err) {
       if (!this.isRunActive(runCtx)) return;
       if (this.getPhase() !== 'waiting_for_quota') {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = redactImageDataUrls(err instanceof Error ? err.message : String(err));
         this.pushTimeline({
           role: 'system',
           kind: 'status',
