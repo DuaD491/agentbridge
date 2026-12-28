@@ -1076,6 +1076,9 @@ function loadSidebarProviderClass(vscodeStub: any): any {
     if (id === '../voice/index.js') {
       return require('../src/voice/index.js');
     }
+    if (id === '../sessions/projectMemory.js') {
+      return require('../src/sessions/projectMemory.js');
+    }
     return require(id);
   };
   const fn = new Function('require', 'module', 'exports', transpiled);
@@ -2207,4 +2210,182 @@ test('Webview styles clickable workspace file references with link blue and no u
   assert.match(rendered, /class="md-file-ref md-file-ref-link"[^>]*data-file-ref="docs\/guide\.md"/);
   assert.match(rendered, /class="md-file-ref md-file-ref-link"[^>]*data-file-ref="src\/lib\.ts"[^>]*><code>src\/lib\.ts<\/code><\/button>/);
   assert.match(rendered, /<a href="https:\/\/example\.com" target="_blank" rel="noopener noreferrer">docs<\/a>/);
+});
+
+test('Webview Project Memory UI renders scoped entries, proposals, task history, escaping, and dispatches edit/confirm/clear messages', () => {
+  const { byId, postedMessages, sendState, sendMessage } = createWebviewHarness();
+
+  // Unresolved workspace disables add/clear and shows warning
+  sendState(
+    { memory: { taskHistory: [] } },
+    { projectMemory: { resolved: false, workspacePath: null, entries: [], pendingProposals: [] } }
+  );
+  assert.equal(byId.get('btnAddMemory')!.disabled, true);
+  assert.equal(byId.get('btnClearMemory')!.disabled, true);
+  assert.match(byId.get('projectMemoryScope')!.innerHTML, /disabled/i);
+
+  // Resolved workspace renders confirmed entries, pending proposals, task history, and escapes HTML
+  sendState(
+    {
+      memory: {
+        astraThreadId: 'astra-1234567890',
+        taskHistory: [
+          {
+            taskId: 't1',
+            title: 'Fix <cache>',
+            status: 'interrupted',
+            revisionCount: 1,
+            changedFilesCount: 2,
+            openFindingsCount: 1,
+            updatedAt: new Date().toISOString(),
+            interruptedByReload: true,
+          },
+        ],
+      },
+    },
+    {
+      projectMemory: {
+        resolved: true,
+        workspacePath: '/repo-alpha',
+        entries: [
+          {
+            id: 'mem-1',
+            category: 'convention',
+            text: 'Use <strict> TypeScript',
+            source: 'user',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        pendingProposals: [
+          {
+            id: 'prop-1',
+            workspacePath: '/repo-alpha',
+            action: 'add',
+            category: 'decision',
+            text: 'Keep <one> chat',
+            proposedBy: 'astra',
+            createdAt: new Date().toISOString(),
+          },
+        ],
+      },
+    }
+  );
+  assert.equal(byId.get('btnAddMemory')!.disabled, false);
+  assert.equal(byId.get('btnClearMemory')!.disabled, false);
+  assert.match(byId.get('projectMemoryScope')!.innerHTML, /\/repo-alpha/);
+  assert.ok(byId.get('projectMemoryList')!.innerHTML.includes('Use &lt;strict&gt; TypeScript'));
+  assert.ok(byId.get('memoryProposalsBox')!.innerHTML.includes('Keep &lt;one&gt; chat'));
+  assert.ok(byId.get('memoryBox')!.innerHTML.includes('Fix &lt;cache&gt;'));
+  assert.ok(byId.get('memoryBox')!.innerHTML.includes('not auto-resumed'));
+
+  // Add entry posts workspace-scoped message
+  byId.get('selMemoryCategory')!.value = 'verification_command';
+  byId.get('inputMemoryText')!.value = 'npm test';
+  byId.get('btnAddMemory')!.dispatchEvent({ type: 'click' });
+  assert.deepEqual(JSON.parse(JSON.stringify(postedMessages.at(-1))), {
+    type: 'addMemoryEntry',
+    workspacePath: '/repo-alpha',
+    category: 'verification_command',
+    text: 'npm test',
+  });
+  assert.equal(byId.get('inputMemoryText')!.value, '');
+
+  // Clear posts workspace-scoped clearProjectMemory message
+  byId.get('btnClearMemory')!.dispatchEvent({ type: 'click' });
+  assert.deepEqual(JSON.parse(JSON.stringify(postedMessages.at(-1))), {
+    type: 'clearProjectMemory',
+    workspacePath: '/repo-alpha',
+  });
+
+  // Feedback message updates status box
+  sendMessage({ type: 'projectMemoryResult', ok: true, message: 'Saved confirmed memory entry.' });
+  assert.equal(byId.get('projectMemoryFeedback')!.textContent, 'Saved confirmed memory entry.');
+});
+
+test('AgentBridgeSidebarProvider rejects cross-workspace project memory edits in multi-root sessions', async () => {
+  const repoA = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-sb-a-'));
+  const repoB = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-sb-b-'));
+  const addedCalls: Array<{ ws: string; cat: string; text: string }> = [];
+  const posted: any[] = [];
+
+  try {
+    const vscodeStub = {
+      workspace: {
+        workspaceFolders: [
+          { name: 'repoA', uri: { fsPath: repoA } },
+          { name: 'repoB', uri: { fsPath: repoB } },
+        ],
+      },
+      window: {
+        showWarningMessage: async () => undefined,
+        showErrorMessage: () => {},
+      },
+    };
+    const Provider = loadSidebarProviderClass(vscodeStub);
+    let receiveHandler: ((msg: any) => Promise<void>) | undefined;
+    const provider = new Provider({
+      extensionUri: { toString: () => 'file:///ext' },
+      orchestrator: {
+        on: () => {},
+        getStateSnapshot: () => ({ sessionId: 's1', sessionWorkspacePath: repoA, timeline: [] }),
+        listSavedSessions: () => [],
+        getProjectMemorySnapshot: (ws: string) => ({
+          resolved: Boolean(ws),
+          workspacePath: ws,
+          entries: [],
+          pendingProposals: [],
+        }),
+        addProjectMemoryEntry: (ws: string, cat: string, text: string) => {
+          addedCalls.push({ ws, cat, text });
+          return { ok: true, entry: { id: 'e1' } };
+        },
+        dismissMemoryProposal: () => true,
+      },
+      telemetry: { getSummary: async () => ({}) },
+      usageManager: { on: () => {} },
+      promptStore: { isCustomized: () => false, getPath: () => '/p' },
+      refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+      getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+      startupWarnings: [],
+    });
+    provider.resolveWebviewView({
+      webview: {
+        options: {},
+        html: '',
+        onDidReceiveMessage: (cb: any) => {
+          receiveHandler = cb;
+          return { dispose: () => {} };
+        },
+        postMessage: async (msg: any) => {
+          posted.push(msg);
+        },
+      },
+    });
+
+    // Attempting to write to repoB while session workspace is repoA must be rejected
+    await receiveHandler!({
+      type: 'addMemoryEntry',
+      workspacePath: repoB,
+      category: 'decision',
+      text: 'Wrong workspace note',
+    });
+    assert.equal(addedCalls.length, 0);
+    assert.equal(posted.find((m) => m.type === 'projectMemoryResult')?.ok, false);
+
+    // Matching session workspace succeeds
+    posted.length = 0;
+    await receiveHandler!({
+      type: 'addMemoryEntry',
+      workspacePath: repoA,
+      category: 'decision',
+      text: 'Right workspace note',
+    });
+    assert.equal(addedCalls.length, 1);
+    assert.equal(addedCalls[0].ws, fs.realpathSync(repoA));
+    assert.equal(posted.find((m) => m.type === 'projectMemoryResult')?.ok, true);
+  } finally {
+    fs.rmSync(repoA, { recursive: true, force: true });
+    fs.rmSync(repoB, { recursive: true, force: true });
+  }
 });

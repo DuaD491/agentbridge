@@ -25,6 +25,8 @@ import type {
   InterventionTarget,
   LiveQuotaSnapshot,
   OrchestratorPhase,
+  PendingMemoryProposal,
+  ProjectMemoryCategory,
   QuotaExhaustionInfo,
   QuotaPoolId,
   QuotaWaitStage,
@@ -36,6 +38,7 @@ import type {
   ReviewerRoutingDecision,
   ReviewerStrategy,
   SolVerdictOutput,
+  TaskRecord,
   UsagePolicyThresholds,
 } from '../types.js';
 import {
@@ -59,6 +62,30 @@ import {
   PromptStore,
 } from '../prompts/promptStore.js';
 import type { ChatSessionStore, SavedSessionSummary } from '../sessions/chatSessionStore.js';
+import {
+  canonicalizeWorkspacePath,
+  extractMemoryProposals,
+  MAX_MEMORY_PROPOSALS,
+  ProjectMemoryStore,
+} from '../sessions/projectMemory.js';
+import {
+  appendTaskDecision,
+  createTaskRecord,
+  markTaskAborted,
+  markTaskCompletedNoReview,
+  markTaskInterrupted,
+  markTaskOverridden,
+  MAX_TASK_RECORDS_PER_SESSION,
+  normalizeTaskRecords,
+  projectContextForAstra,
+  projectContextForHelium,
+  projectContextForReviewer,
+  projectContextForReviewerFollowup,
+  recordTaskFixAttempt,
+  recordTaskReviewOutcome,
+  summarizeTaskRecordsForUi,
+  updateTaskFromPlan,
+} from '../sessions/taskHistory.js';
 import {
   ASTRA_TURN_JSON_SCHEMA,
   buildHeliumPrompt,
@@ -159,7 +186,6 @@ export interface GitSnapshotHooks {
 }
 
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
-
 interface RunContext {
   generation: number;
   sessionId: string;
@@ -235,6 +261,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
   private telemetry: TelemetryStore;
   private usageManager?: ActiveUsageManager;
   private sessionStore?: ChatSessionStore;
+  private projectMemoryStore?: ProjectMemoryStore;
   private getConfig: () => BridgeConfig;
   private getDiscoveredModels: () => { codexModels: DiscoveredModel[]; heliumModels: DiscoveredModel[] };
   private enforceVerifiedCatalog: boolean;
@@ -256,6 +283,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
   private pendingAstraSyncNotes: string[] = [];
 
   private activeTask: ActiveTaskContext | null = null;
+  private activeTaskRecordId: string | null = null;
+  private taskRecords: TaskRecord[] = [];
+  private pendingMemoryProposals: PendingMemoryProposal[] = [];
   private lastSolReviewId: string | null = null;
   private lastRoutingDecision: ReviewerRoutingDecision | null = null;
   private abortController: AbortController | null = null;
@@ -272,6 +302,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     telemetry: TelemetryStore;
     usageManager?: ActiveUsageManager;
     sessionStore?: ChatSessionStore;
+    projectMemoryStore?: ProjectMemoryStore;
     getConfig: () => Partial<BridgeConfig> & Pick<BridgeConfig, 'astraModel' | 'astraEffort' | 'heliumModel' | 'solModel' | 'heliumSkipPermissions'>;
     getDiscoveredModels?: () => { codexModels: DiscoveredModel[]; heliumModels: DiscoveredModel[] };
     gitHooks?: GitSnapshotHooks;
@@ -287,6 +318,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.telemetry = params.telemetry;
     this.usageManager = params.usageManager;
     this.sessionStore = params.sessionStore;
+    this.projectMemoryStore = params.projectMemoryStore;
     this.getDiscoveredModels =
       params.getDiscoveredModels ?? (() => ({ codexModels: [], heliumModels: [] }));
     // When a model discovery source is wired in, strictly restrict recovery & reviewer dispatch
@@ -448,7 +480,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
   private persistCurrentSession(): void {
     if (!this.sessionStore) return;
-    if (this.timeline.length === 0 && !this.astraThreadId) return;
+    if (this.timeline.length === 0 && !this.astraThreadId && this.taskRecords.length === 0) return;
     this.sessionStore.upsert({
       sessionId: this.sessionId,
       title: this.sessionTitle,
@@ -457,9 +489,172 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       astraPromptHash: this.astraPromptHash,
       pendingAstraSyncNotes: [...this.pendingAstraSyncNotes],
       timeline: [...this.timeline],
+      taskRecords: this.taskRecords.slice(-MAX_TASK_RECORDS_PER_SESSION),
+      activeTaskId: this.activeTask?.taskId ?? this.activeTaskRecordId ?? null,
       createdAt: this.sessionCreatedAt,
       updatedAt: new Date().toISOString(),
     });
+  }
+
+  private getProjectMemoryBlock(workspacePath: string | null | undefined): string | null {
+    if (!this.projectMemoryStore) return null;
+    const canonical = canonicalizeWorkspacePath(workspacePath);
+    if (!canonical) return null;
+    return this.projectMemoryStore.formatForPrompt(canonical);
+  }
+
+  private getTaskRecord(taskId: string | null | undefined): TaskRecord | null {
+    if (!taskId) return null;
+    return this.taskRecords.find((r) => r.taskId === taskId) ?? null;
+  }
+
+  private upsertTaskRecord(record: TaskRecord): void {
+    const idx = this.taskRecords.findIndex((r) => r.taskId === record.taskId);
+    if (idx >= 0) {
+      this.taskRecords[idx] = record;
+    } else {
+      this.taskRecords.push(record);
+    }
+    if (this.taskRecords.length > MAX_TASK_RECORDS_PER_SESSION) {
+      this.taskRecords = this.taskRecords.slice(-MAX_TASK_RECORDS_PER_SESSION);
+    }
+  }
+
+  private stageMemoryProposalsFromText(
+    rawText: string,
+    workspacePath: string,
+    proposedBy: 'astra' | 'reviewer' | 'helium'
+  ): string {
+    const extracted = extractMemoryProposals(rawText);
+    if (extracted.proposals.length > 0) {
+      const canonical = canonicalizeWorkspacePath(workspacePath);
+      if (canonical) {
+        const nowIso = new Date().toISOString();
+        for (const p of extracted.proposals) {
+          const dup = this.pendingMemoryProposals.some(
+            (existing) =>
+              existing.workspacePath === canonical &&
+              existing.category === p.category &&
+              existing.text.toLowerCase() === p.text.toLowerCase() &&
+              existing.action === p.action
+          );
+          if (dup) continue;
+          this.pendingMemoryProposals.push({
+            id: crypto.randomUUID().slice(0, 12),
+            workspacePath: canonical,
+            action: p.action,
+            category: p.category,
+            text: p.text,
+            targetEntryId: p.targetEntryId,
+            reason: p.reason,
+            proposedBy,
+            createdAt: nowIso,
+          });
+        }
+        if (this.pendingMemoryProposals.length > MAX_MEMORY_PROPOSALS) {
+          this.pendingMemoryProposals = this.pendingMemoryProposals.slice(-MAX_MEMORY_PROPOSALS);
+        }
+      }
+    }
+    return extracted.cleanedText;
+  }
+
+  public getProjectMemorySnapshot(workspacePath: string | null | undefined) {
+    const canonical = canonicalizeWorkspacePath(workspacePath);
+    if (!canonical || !this.projectMemoryStore) {
+      return {
+        resolved: Boolean(canonical),
+        workspacePath: canonical,
+        entries: [],
+        pendingProposals: [],
+      };
+    }
+    return {
+      resolved: true,
+      workspacePath: canonical,
+      entries: this.projectMemoryStore.getEntries(canonical),
+      pendingProposals: this.pendingMemoryProposals.filter((p) => p.workspacePath === canonical),
+    };
+  }
+
+  public addProjectMemoryEntry(
+    workspacePath: string | null | undefined,
+    category: ProjectMemoryCategory,
+    text: string
+  ) {
+    if (!this.projectMemoryStore) {
+      return { ok: false as const, error: 'Project memory store is not configured.' };
+    }
+    const res = this.projectMemoryStore.addEntry(workspacePath, { category, text, source: 'user' });
+    if (res.ok) this.emit('stateChanged', this.getStateSnapshot());
+    return res;
+  }
+
+  public updateProjectMemoryEntry(
+    workspacePath: string | null | undefined,
+    entryId: string,
+    text: string,
+    category?: ProjectMemoryCategory
+  ) {
+    if (!this.projectMemoryStore) {
+      return { ok: false as const, error: 'Project memory store is not configured.' };
+    }
+    const res = this.projectMemoryStore.updateEntry(workspacePath, entryId, { category, text });
+    if (res.ok) this.emit('stateChanged', this.getStateSnapshot());
+    return res;
+  }
+
+  public deleteProjectMemoryEntry(workspacePath: string | null | undefined, entryId: string): boolean {
+    if (!this.projectMemoryStore) return false;
+    const deleted = this.projectMemoryStore.deleteEntry(workspacePath, entryId);
+    if (deleted) this.emit('stateChanged', this.getStateSnapshot());
+    return deleted;
+  }
+
+  public clearProjectMemory(workspacePath: string | null | undefined): boolean {
+    if (!this.projectMemoryStore) return false;
+    const cleared = this.projectMemoryStore.clearWorkspace(workspacePath);
+    if (cleared) this.emit('stateChanged', this.getStateSnapshot());
+    return cleared;
+  }
+
+  public confirmMemoryProposal(proposalId: string, expectedWorkspacePath?: string | null) {
+    if (!this.projectMemoryStore) {
+      return { ok: false as const, error: 'Project memory store is not configured.' };
+    }
+    const idx = this.pendingMemoryProposals.findIndex((p) => p.id === proposalId);
+    if (idx < 0) {
+      return { ok: false as const, error: 'Memory proposal no longer exists.' };
+    }
+    const proposal = this.pendingMemoryProposals[idx];
+    if (expectedWorkspacePath !== undefined) {
+      const expectedCanonical = canonicalizeWorkspacePath(expectedWorkspacePath);
+      if (!expectedCanonical || expectedCanonical !== proposal.workspacePath) {
+        return {
+          ok: false as const,
+          error: 'Proposal belongs to a different workspace and cannot be applied here.',
+        };
+      }
+    }
+    const res = this.projectMemoryStore.applyProposal(proposal.workspacePath, {
+      action: proposal.action,
+      category: proposal.category,
+      text: proposal.text,
+      targetEntryId: proposal.targetEntryId,
+    });
+    if (res.ok) {
+      this.pendingMemoryProposals.splice(idx, 1);
+      this.emit('stateChanged', this.getStateSnapshot());
+    }
+    return res;
+  }
+
+  public dismissMemoryProposal(proposalId: string): boolean {
+    const idx = this.pendingMemoryProposals.findIndex((p) => p.id === proposalId);
+    if (idx < 0) return false;
+    this.pendingMemoryProposals.splice(idx, 1);
+    this.emit('stateChanged', this.getStateSnapshot());
+    return true;
   }
 
   public listSavedSessions(currentWorkspacePath: string | null): SavedSessionSummary[] {
@@ -486,6 +681,23 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.astraPromptHash = saved.astraPromptHash;
     this.pendingAstraSyncNotes = [...(saved.pendingAstraSyncNotes || [])];
     this.timeline = [...(saved.timeline || [])];
+    this.taskRecords = normalizeTaskRecords(saved.taskRecords).map((r) => {
+      const copy = { ...r, decisions: [...r.decisions], findings: [...r.findings], fixes: [...r.fixes], reviewPasses: [...r.reviewPasses], testEvidence: [...r.testEvidence] };
+      if (copy.status === 'planning' || copy.status === 'implementing' || copy.status === 'reviewing') {
+        markTaskInterrupted(
+          copy,
+          'Previous run was interrupted by reload/restart — not auto-resumed. Inspect workspace before continuing.',
+          true
+        );
+      } else if (copy.status === 'awaiting_intervention' && copy.lastDiffPreview) {
+        copy.evidenceFreshness = 'prior_session_snapshot';
+      }
+      return copy;
+    });
+    this.activeTaskRecordId = saved.activeTaskId && this.taskRecords.some((r) => r.taskId === saved.activeTaskId)
+      ? saved.activeTaskId
+      : null;
+    this.pendingMemoryProposals = [];
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
@@ -573,6 +785,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.astraPromptHash = null;
     this.pendingAstraSyncNotes = [];
     this.timeline = importedTimeline;
+    this.taskRecords = [];
+    this.activeTaskRecordId = null;
+    this.pendingMemoryProposals = [];
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
@@ -592,6 +807,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.astraWorkspacePath = null;
     this.astraPromptHash = null;
     this.pendingAstraSyncNotes = [];
+    this.taskRecords = [];
+    this.activeTaskRecordId = null;
+    this.pendingMemoryProposals = [];
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
@@ -627,6 +845,19 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       this.abortController = null;
     }
     if ((wasWaitingForQuota || wasActivelyRunning) && !this.isDisposed && !silent) {
+      if (this.activeTask && !this.activeTask.lastSolVerdict) {
+        const rec = this.getTaskRecord(this.activeTask.taskId);
+        if (rec) {
+          markTaskInterrupted(
+            rec,
+            wasWaitingForQuota
+              ? 'Waiting for quota cancelled by user.'
+              : 'Run cancelled by user.',
+            false
+          );
+          this.persistCurrentSession();
+        }
+      }
       this.pushTimeline({
         role: 'system',
         kind: 'status',
@@ -657,6 +888,8 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       heliumConversationId: this.activeTask?.heliumConversationId ?? null,
       reviewerConversationId:
         this.activeTask?.agyReviewConversationId ?? this.activeTask?.solThreadId ?? null,
+      taskHistory: summarizeTaskRecordsForUi(this.taskRecords),
+      pendingMemoryProposals: [...this.pendingMemoryProposals],
     };
   }
 
@@ -825,6 +1058,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       return this.usageManager.getCachedSnapshot();
     }
   }
+
 
   private getStagePools(
     stage: QuotaWaitStage,
@@ -1574,6 +1808,14 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         `[AgentBridge Background Sync — Work Completed Since Last Astra Turn]\n${params.drainedNotes.join('\n---\n')}`
       );
     }
+    const astraReferenceContext = projectContextForAstra({
+      projectMemoryBlock: this.getProjectMemoryBlock(params.effectiveWorkspace),
+      taskRecords: this.taskRecords,
+      activeTaskId: this.activeTask?.taskId ?? this.activeTaskRecordId,
+    });
+    if (astraReferenceContext) {
+      prefixParts.push(astraReferenceContext);
+    }
     prefixParts.push(
       cfg.reviewPassEnabled
         ? `[AgentBridge Reviewer Preference] Configured reviewer thinking effort is "${cfg.reviewerEffort}" (overrides sol_verification.effort; user controls this in settings).`
@@ -1624,6 +1866,11 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     }
 
     const astraOut = astraAttempt.parsed;
+    const cleanedChatResponse = this.stageMemoryProposalsFromText(
+      astraOut.chat_response,
+      params.effectiveWorkspace,
+      'astra'
+    );
 
     if (astraAttempt.usedFallback) {
       // Keep unsent sync notes durable until a real Codex Astra turn consumes them,
@@ -1631,7 +1878,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       this.pendingAstraSyncNotes.push(
         `[Planned via fallback ${astraAttempt.actualModel} while Codex recovered]\n` +
           `User: ${params.userText}\n` +
-          `Astra fallback response: ${astraOut.chat_response.slice(0, 600)}`
+          `Astra fallback response: ${cleanedChatResponse.slice(0, 600)}`
       );
       this.persistCurrentSession();
     } else if (params.drainedNotes.length > 0) {
@@ -1661,7 +1908,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         model: astraAttempt.actualModel,
         effort: astraAttempt.actualEffort,
         routingReason: astraAttempt.throttledReason ?? undefined,
-        markdown: astraOut.chat_response,
+        markdown: cleanedChatResponse,
       });
       this.setPhase('idle', '');
       this.emit('telemetryUpdated');
@@ -1697,7 +1944,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       reviewSkipSource: reviewDecision.skipSource ?? undefined,
       reviewSkipReason: !reviewDecision.runReview ? reviewDecision.reason : undefined,
       markdown:
-        `${astraOut.chat_response}\n\n` +
+        `${cleanedChatResponse}\n\n` +
         `**Objective for Helium:** ${delegation.helium_instructions.objective}\n` +
         (delegation.helium_instructions.target_files.length > 0
           ? `\n**Target files:** \`${delegation.helium_instructions.target_files.join('`, `')}\``
@@ -1707,6 +1954,18 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           ? `\n_${astraAttempt.throttledReason}_`
           : ''),
     });
+
+    this.upsertTaskRecord(
+      createTaskRecord({
+        taskId,
+        workspacePath: params.effectiveWorkspace,
+        originalUserPrompt: params.userText,
+        delegation,
+        reviewDecision,
+      })
+    );
+    this.activeTaskRecordId = taskId;
+    this.persistCurrentSession();
 
     this.activeTask = {
       taskId,
@@ -1758,7 +2017,12 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
     const prevActiveTask = this.phase === 'awaiting_intervention' ? this.activeTask : null;
     if (prevActiveTask) {
+      const prevRec = this.getTaskRecord(prevActiveTask.taskId);
+      if (prevRec) {
+        markTaskAborted(prevRec, 'Superseded by a new user prompt.');
+      }
       this.activeTask = null;
+      this.activeTaskRecordId = null;
       this.lastSolReviewId = null;
       this.emit('clearDiagnostics');
     }
@@ -1946,6 +2210,11 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       );
 
       const skipReview = !task.reviewDecision.runReview;
+      const heliumReferenceContext = projectContextForHelium({
+        projectMemoryBlock: this.getProjectMemoryBlock(task.workspacePath),
+        task: this.getTaskRecord(task.taskId),
+        isQuotaContinuation: hadQuotaFailure || candidate.isFallback,
+      });
       const heliumTaskPrompt = buildHeliumPrompt(
         task.originalUserPrompt,
         task.delegation,
@@ -1956,8 +2225,11 @@ export class AgentBridgeOrchestrator extends EventEmitter {
               finalUserSummary: true,
               reviewSkipReason: task.reviewDecision.reason,
               canEscalateToReview: task.reviewDecision.skipSource === 'astra',
+              referenceContext: heliumReferenceContext || undefined,
             }
-          : undefined
+          : heliumReferenceContext
+            ? { referenceContext: heliumReferenceContext }
+            : undefined
       );
       const heliumPrompt = `${this.getPrompt('helium')}\n\n---\n\n${heliumTaskPrompt}`;
 
@@ -2007,6 +2279,17 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
         const partialDelta = await this.gitHooks.captureDelta(baseline).catch(() => null);
         if (!this.isRunActive(runCtx)) return;
+        const failedRec = this.getTaskRecord(task.taskId);
+        if (failedRec) {
+          recordTaskFixAttempt(failedRec, {
+            attemptNumber,
+            modelId: candidate.modelId,
+            result: res,
+            gitDelta: partialDelta,
+            hadQuotaFallback: true,
+          });
+          this.persistCurrentSession();
+        }
         await this.telemetry.recordHeliumRun({
           taskId: task.taskId,
           attemptNumber,
@@ -2036,6 +2319,21 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     if (!this.isRunActive(runCtx)) return;
     task.lastGitDelta = gitDelta;
 
+    const implRec = this.getTaskRecord(task.taskId);
+    if (implRec) {
+      recordTaskFixAttempt(implRec, {
+        attemptNumber,
+        modelId: actualHeliumModel,
+        result: heliumResult,
+        gitDelta,
+        hadQuotaFallback: hadQuotaFailure,
+      });
+      if (task.reviewDecision.runReview) {
+        implRec.status = 'reviewing';
+      }
+      this.persistCurrentSession();
+    }
+
     await this.telemetry.recordHeliumRun({
       taskId: task.taskId,
       attemptNumber,
@@ -2057,6 +2355,10 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           revisionCount: task.revisionCount,
         });
         if (!this.isRunActive(runCtx)) return;
+        const abortedRec = this.getTaskRecord(task.taskId);
+        if (abortedRec) {
+          markTaskAborted(abortedRec, `Helium finished with status ${heliumResult.status}.`);
+        }
         this.pushTimeline({
           role: 'system',
           kind: 'status',
@@ -2067,7 +2369,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             (heliumResult.rawError ? `\n\n\`\`\`\n${heliumResult.rawError}\n\`\`\`` : ''),
         });
         this.activeTask = null;
+        this.activeTaskRecordId = null;
         this.lastSolReviewId = null;
+        this.persistCurrentSession();
         this.setPhase('idle', '');
         this.emit('telemetryUpdated');
         return;
@@ -2087,6 +2391,13 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             responseText: escalation.cleanedText,
           };
           task.lastHeliumResult = heliumResult;
+          const escRec = this.getTaskRecord(task.taskId);
+          if (escRec) {
+            escRec.reviewDecision = { ...task.reviewDecision };
+            escRec.status = 'reviewing';
+            appendTaskDecision(escRec, 'system', `Review escalated by Helium: ${escalation.reason}`);
+            this.persistCurrentSession();
+          }
           this.pushTimeline({
             role: 'system',
             kind: 'status',
@@ -2145,15 +2456,21 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         reviewSkipReason: skipReason,
       });
 
+      const noReviewRec = this.getTaskRecord(task.taskId);
+      if (noReviewRec) {
+        markTaskCompletedNoReview(noReviewRec, finalSummaryText, skipLabel, skipReason);
+      }
+
       this.pendingAstraSyncNotes.push(
         `Task "${task.delegation.task_title}" completed without independent review (skipped by ${skipLabel}: ${skipReason}).\n` +
           `Changed files: ${gitDelta.changedFiles.join(', ') || 'none'}.\n` +
           `Implemented by ${actualHeliumModel}. Summary delivered to user:\n${finalSummaryText}`
       );
+      this.activeTask = null;
+      this.activeTaskRecordId = null;
+      this.lastSolReviewId = null;
       this.persistCurrentSession();
 
-      this.activeTask = null;
-      this.lastSolReviewId = null;
       this.setPhase('idle', '');
       this.emit('telemetryUpdated');
       return;
@@ -2192,12 +2509,19 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     const cfg = this.getConfig();
     const allowAntigravity = Boolean(this.helium.runReview);
 
+    const reviewerReferenceContext = projectContextForReviewer({
+      projectMemoryBlock: this.getProjectMemoryBlock(task.workspacePath),
+      task: this.getTaskRecord(task.taskId),
+      attemptNumber,
+      hasFreshDiff: Boolean(gitDelta.diffText || gitDelta.untrackedSnapshots.length > 0),
+    });
     const reviewPrompt = buildSolReviewPrompt({
       originalUserPrompt: task.originalUserPrompt,
       delegation: task.delegation,
       heliumResult,
       gitDelta,
       attemptNumber,
+      referenceContext: reviewerReferenceContext || undefined,
     });
 
     let snapshot = await this.getLiveQuotaSnapshot(true);
@@ -2260,7 +2584,6 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       attemptedPools.push(poolId);
       candidateSolThreadId = null;
       candidateAgyConvId = null;
-
       this.setPhase(
         'sol_reviewing',
         `Verifying with ${candidate.displayLabel} (effort: ${formatReviewerEffortLabel(candidate)})...`
@@ -2369,6 +2692,23 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.lastRoutingDecision = routing;
     this.lastSolReviewId = recordedReviewId;
 
+    const reviewRec = this.getTaskRecord(task.taskId);
+    if (reviewRec) {
+      recordTaskReviewOutcome(reviewRec, {
+        attemptNumber,
+        reviewerProvider: routing.provider,
+        reviewerFamily: routing.family,
+        reviewerModelId: routing.modelId,
+        reviewerLabel: routing.displayLabel,
+        effort: routingEffortLabel,
+        solThreadId: task.solThreadId,
+        agyReviewConversationId: task.agyReviewConversationId,
+        verdict,
+        gitDelta,
+        usedQuotaFallback: attemptedFamilies.length > 1,
+      });
+    }
+
     // Refresh live quota snapshot post-review so UI gauges reflect new usage immediately
     if (this.usageManager) {
       void this.usageManager
@@ -2423,16 +2763,19 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           `Changed files: ${gitDelta.changedFiles.join(', ') || 'none'}.${docsSyncLine}\n` +
           `Verified by ${routing.displayLabel} (effort=${routingEffortLabel}). Summary delivered to user:\n${summaryText}`
       );
+      this.activeTask = null;
+      this.activeTaskRecordId = null;
+      this.lastSolReviewId = null;
       this.persistCurrentSession();
 
-      this.activeTask = null;
-      this.lastSolReviewId = null;
       this.setPhase('idle', '');
       this.emit('telemetryUpdated');
       return;
     }
 
     // Reviewer rejected (approved === false)
+    this.activeTaskRecordId = task.taskId;
+    this.persistCurrentSession();
     this.pushTimeline({
       role: 'sol',
       kind: 'sol_rejected',
@@ -2485,14 +2828,31 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     let lastReason = 'All reviewer pools are currently exhausted.';
     let previousReviewer: string | null = null;
 
-    const buildFallbackQuestion = () =>
-      `[Follow-up on rejected review for "${task.delegation.task_title}"]\n` +
-      `Headline: ${verdict?.rejection_headline || 'Issues detected'}\n` +
-      `Findings:\n` +
-      (verdict?.issues
-        .map((iss) => `- [${iss.gravity}] ${iss.file}:${iss.start_line}: ${iss.why_it_matters}`)
-        .join('\n') || '(none)') +
-      `\n\nUser question:\n${question}`;
+    const followupReferenceContext = projectContextForReviewerFollowup({
+      projectMemoryBlock: this.getProjectMemoryBlock(task.workspacePath),
+      task: this.getTaskRecord(task.taskId),
+      hasFreshDiff: false,
+    });
+    const buildResumedQuestion = () => {
+      const parts: string[] = [];
+      if (followupReferenceContext) parts.push(followupReferenceContext);
+      parts.push(`[User Follow-Up Question]\n${question}`);
+      return parts.join('\n\n');
+    };
+    const buildFallbackQuestion = () => {
+      const parts: string[] = [];
+      if (followupReferenceContext) parts.push(followupReferenceContext);
+      parts.push(
+        `[Follow-up on rejected review for "${task.delegation.task_title}"]\n` +
+          `Headline: ${verdict?.rejection_headline || 'Issues detected'}\n` +
+          `Findings:\n` +
+          (verdict?.issues
+            .map((iss) => `- [${iss.gravity}] ${iss.file}:${iss.start_line}: ${iss.why_it_matters}`)
+            .join('\n') || '(none)') +
+          `\n\nUser question:\n${question}`
+      );
+      return parts.join('\n\n');
+    };
 
     while (true) {
       if (!this.isRunActive(runCtx)) return;
@@ -2617,7 +2977,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         if (chosen.provider === 'antigravity' && this.helium.runReview) {
           const canResume = chosen.isSameReviewer && Boolean(task.agyReviewConversationId);
           const agyReply = await this.helium.runReview<string>({
-            prompt: canResume ? question : buildFallbackQuestion(),
+            prompt: canResume ? buildResumedQuestion() : buildFallbackQuestion(),
             cwd: task.workspacePath,
             model: chosen.modelId,
             allowDocEdits: false, // Strictly read-only follow-up!
@@ -2647,7 +3007,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
           const reply = await this.codex.runTurn<string>({
             threadId: solThreadId,
-            text: canResume ? question : buildFallbackQuestion(),
+            text: canResume ? buildResumedQuestion() : buildFallbackQuestion(),
             model: chosen.modelId,
             effort: chosen.effort,
             cwd: task.workspacePath,
@@ -2723,7 +3083,13 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       ? `[AgentBridge Reviewer Preference] Configured reviewer thinking effort is "${cfg.reviewerEffort}" (overrides sol_verification.effort; user controls this in settings).`
       : `[AgentBridge Reviewer Preference] Independent review pass is currently disabled in settings (configured reviewer thinking effort preference remains "${cfg.reviewerEffort}").`;
 
+    const astraEscalationRef = projectContextForAstra({
+      projectMemoryBlock: this.getProjectMemoryBlock(task.workspacePath),
+      taskRecords: this.taskRecords,
+      activeTaskId: task.taskId,
+    });
     const solReportText =
+      (astraEscalationRef ? `${astraEscalationRef}\n\n` : '') +
       `[AgentBridge Escalation — ${task.reviewerDisplayLabel} Rejected Helium Pass #${task.revisionCount + 1}]\n` +
       `Task: "${task.delegation.task_title}"\n` +
       `Changed files: ${task.lastGitDelta?.changedFiles.join(', ') || 'none'}\n` +
@@ -2776,10 +3142,15 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     if (!astraAttempt || !this.isRunActive(runCtx)) return;
 
     const parsed = astraAttempt.parsed;
+    const cleanedEscalationResponse = this.stageMemoryProposalsFromText(
+      parsed.chat_response,
+      task.workspacePath,
+      'astra'
+    );
     if (astraAttempt.usedFallback) {
       this.pendingAstraSyncNotes.push(
         `[Escalation handled via fallback ${astraAttempt.actualModel} while Codex recovered]\n` +
-          `Task: "${task.delegation.task_title}"\nUser note: ${noteForAstra}\nResponse: ${parsed.chat_response.slice(0, 600)}`
+          `Task: "${task.delegation.task_title}"\nUser note: ${noteForAstra}\nResponse: ${cleanedEscalationResponse.slice(0, 600)}`
       );
       this.persistCurrentSession();
     }
@@ -2798,6 +3169,12 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     if (!this.isRunActive(runCtx)) return;
 
     if (parsed.mode === 'chat_only' || !parsed.delegation) {
+      const escRec = this.getTaskRecord(task.taskId);
+      if (escRec) {
+        appendTaskDecision(escRec, 'user', `Escalated to Astra: ${noteForAstra}`);
+        appendTaskDecision(escRec, 'astra', `Advised without replan: ${cleanedEscalationResponse.slice(0, 220)}`);
+        this.persistCurrentSession();
+      }
       this.pushTimeline({
         role: 'astra',
         kind: 'message',
@@ -2805,7 +3182,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         effort: astraAttempt.actualEffort,
         routingReason: astraAttempt.throttledReason ?? undefined,
         taskId: task.taskId,
-        markdown: parsed.chat_response,
+        markdown: cleanedEscalationResponse,
       });
       this.setPhase('awaiting_intervention', 'Paused: Choose next action for this task');
       return;
@@ -2818,6 +3195,12 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     task.delegation = parsed.delegation;
     task.reviewDecision = revisedReviewDecision;
     task.revisionCount += 1;
+    const replanRec = this.getTaskRecord(task.taskId);
+    if (replanRec) {
+      replanRec.revisionCount = task.revisionCount;
+      updateTaskFromPlan(replanRec, parsed.delegation, revisedReviewDecision, noteForAstra);
+      this.persistCurrentSession();
+    }
     this.emit('clearDiagnostics');
     await this.telemetry.updateTaskDelegation(task.taskId, parsed.delegation, cfg.reviewerEffort);
     if (!this.isRunActive(runCtx)) return;
@@ -2835,7 +3218,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       reviewSkipSource: revisedReviewDecision.skipSource ?? undefined,
       reviewSkipReason: !revisedReviewDecision.runReview ? revisedReviewDecision.reason : undefined,
       markdown:
-        `${parsed.chat_response}\n\n` +
+        `${cleanedEscalationResponse}\n\n` +
         `**Updated Objective for Helium:** ${parsed.delegation.helium_instructions.objective}` +
         this.formatReviewDecisionLine(revisedReviewDecision, cfg.reviewerEffort) +
         (astraAttempt.throttledReason
@@ -2878,9 +3261,17 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         overriddenReviewId: this.lastSolReviewId,
       });
 
+      const overrideRec = this.getTaskRecord(task.taskId);
+      if (overrideRec) {
+        markTaskOverridden(overrideRec, overrideSummary);
+      }
+
       this.pendingAstraSyncNotes.push(
         `Task "${task.delegation.task_title}" was accepted via user override over ${task.reviewerDisplayLabel} warning ("${verdict?.rejection_headline || ''}"). Changed files: ${task.lastGitDelta?.changedFiles.join(', ') || 'none'}. User note: ${overrideSummary}`
       );
+      this.activeTask = null;
+      this.activeTaskRecordId = null;
+      this.lastSolReviewId = null;
       this.persistCurrentSession();
 
       this.pushTimeline({
@@ -2890,8 +3281,6 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         markdown: `**Approved via User Override.** Warnings dismissed and logged in telemetry.${userNote ? ` Note: _${userNote}_` : ''}`,
       });
 
-      this.activeTask = null;
-      this.lastSolReviewId = null;
       this.setPhase('idle', '');
       this.emit('telemetryUpdated');
       return;
@@ -2927,6 +3316,18 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             }
           : this.computeEffectiveReviewDecision(task.delegation, false);
         task.revisionCount += 1;
+        const revRec = this.getTaskRecord(task.taskId);
+        if (revRec) {
+          revRec.revisionCount = task.revisionCount;
+          revRec.reviewDecision = { ...task.reviewDecision };
+          revRec.status = 'implementing';
+          if (userNote) {
+            appendTaskDecision(revRec, 'user', `Steering for Helium revision #${task.revisionCount}: ${userNote}`);
+          } else {
+            appendTaskDecision(revRec, 'user', `Requested Helium revision #${task.revisionCount} for reviewer findings.`);
+          }
+          this.persistCurrentSession();
+        }
         this.emit('clearDiagnostics');
 
         const issuesReport =

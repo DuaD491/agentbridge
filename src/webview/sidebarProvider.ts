@@ -18,7 +18,7 @@ import {
 } from '../orchestrator/schemas.js';
 import type { AgentBridgeOrchestrator } from '../orchestrator/stateMachine.js';
 import type { TelemetryStore } from '../telemetry/store.js';
-import type { DiscoveredModel, InterventionTarget } from '../types.js';
+import type { DiscoveredModel, InterventionTarget, ProjectMemoryCategory } from '../types.js';
 import type { ActiveUsageManager } from '../usage/usageManager.js';
 import { normalizeReviewerPriorityOrder } from '../usage/usageManager.js';
 import {
@@ -27,6 +27,12 @@ import {
   AgentPromptRole,
   PromptStore,
 } from '../prompts/promptStore.js';
+import {
+  canonicalizeWorkspacePath,
+  normalizeProjectMemoryCategory,
+  PROJECT_MEMORY_CATEGORIES,
+  PROJECT_MEMORY_CATEGORY_LABELS,
+} from '../sessions/projectMemory.js';
 import {
   normalizeVoiceLanguage,
   normalizeVoiceMaxDuration,
@@ -488,6 +494,11 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
   public pushStateOnly(): void {
     if (!this.view) return;
     const workspacePath = this.getActiveWorkspacePath();
+    const memoryTargetWorkspace = this.getPreferredWorkspacePath();
+    const projectMemory =
+      typeof this.orchestrator.getProjectMemorySnapshot === 'function'
+        ? this.orchestrator.getProjectMemorySnapshot(memoryTargetWorkspace)
+        : { resolved: false, workspacePath: null, entries: [], pendingProposals: [] };
     void this.view.webview.postMessage({
       type: 'state',
       workspacePath,
@@ -496,6 +507,13 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
       orchestrator: this.orchestrator.getStateSnapshot(),
       savedSessions: this.orchestrator.listSavedSessions(workspacePath),
       codexThreads: this.cachedCodexThreads,
+      projectMemory: {
+        ...projectMemory,
+        categories: PROJECT_MEMORY_CATEGORIES.map((id) => ({
+          id,
+          label: PROJECT_MEMORY_CATEGORY_LABELS[id],
+        })),
+      },
       prompts: AGENT_PROMPT_ROLES.map((role) => ({
         role,
         label: AGENT_PROMPT_LABELS[role],
@@ -790,6 +808,118 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
         resolution.column || 1
       );
     }
+  }
+
+  private postProjectMemoryFeedback(ok: boolean, message: string): void {
+    if (!this.view) return;
+    void this.view.webview.postMessage({
+      type: 'projectMemoryResult',
+      ok,
+      message,
+    });
+  }
+
+  private async handleProjectMemoryMessage(msg: any): Promise<void> {
+    if (msg.type === 'dismissMemoryProposal') {
+      const proposalId = typeof msg.proposalId === 'string' ? msg.proposalId : '';
+      if (proposalId) {
+        this.orchestrator.dismissMemoryProposal(proposalId);
+        this.postProjectMemoryFeedback(true, 'Dismissed memory proposal.');
+      }
+      this.pushStateOnly();
+      return;
+    }
+
+    const activeWs = this.getPreferredWorkspacePath();
+    const resolvedActive = canonicalizeWorkspacePath(activeWs);
+    if (!resolvedActive) {
+      this.postProjectMemoryFeedback(
+        false,
+        'Workspace identity is unresolved. Open a workspace folder before managing project memory.'
+      );
+      return;
+    }
+
+    if (typeof msg.workspacePath === 'string' && msg.workspacePath.trim()) {
+      const requestedCanonical = canonicalizeWorkspacePath(msg.workspacePath);
+      if (!requestedCanonical || requestedCanonical !== resolvedActive) {
+        this.postProjectMemoryFeedback(
+          false,
+          'Memory scope changed — refresh and retry against the current workspace root.'
+        );
+        this.pushStateOnly();
+        return;
+      }
+    }
+
+    switch (msg.type) {
+      case 'addMemoryEntry': {
+        const category = normalizeProjectMemoryCategory(msg.category) as ProjectMemoryCategory | null;
+        if (!category) {
+          this.postProjectMemoryFeedback(false, 'Select a valid memory category.');
+          return;
+        }
+        const res = this.orchestrator.addProjectMemoryEntry(
+          resolvedActive,
+          category,
+          String(msg.text || '')
+        );
+        this.postProjectMemoryFeedback(
+          res.ok,
+          res.ok ? 'Saved confirmed memory entry.' : res.error
+        );
+        break;
+      }
+      case 'updateMemoryEntry': {
+        const entryId = typeof msg.entryId === 'string' ? msg.entryId : '';
+        const category = msg.category
+          ? (normalizeProjectMemoryCategory(msg.category) as ProjectMemoryCategory | null) ?? undefined
+          : undefined;
+        const res = this.orchestrator.updateProjectMemoryEntry(
+          resolvedActive,
+          entryId,
+          String(msg.text || ''),
+          category
+        );
+        this.postProjectMemoryFeedback(
+          res.ok,
+          res.ok ? 'Updated memory entry.' : res.error
+        );
+        break;
+      }
+      case 'deleteMemoryEntry': {
+        const entryId = typeof msg.entryId === 'string' ? msg.entryId : '';
+        const deleted = this.orchestrator.deleteProjectMemoryEntry(resolvedActive, entryId);
+        this.postProjectMemoryFeedback(
+          deleted,
+          deleted ? 'Deleted memory entry.' : 'Memory entry not found.'
+        );
+        break;
+      }
+      case 'clearProjectMemory': {
+        const confirmed =
+          msg.confirmed === true ||
+          (await vscode.window.showWarningMessage(
+            `Clear all saved project memory for "${path.basename(resolvedActive)}"?`,
+            { modal: true },
+            'Clear Memory'
+          )) === 'Clear Memory';
+        if (!confirmed) return;
+        this.orchestrator.clearProjectMemory(resolvedActive);
+        this.postProjectMemoryFeedback(true, 'Cleared project memory for this workspace.');
+        break;
+      }
+      case 'confirmMemoryProposal': {
+        const proposalId = typeof msg.proposalId === 'string' ? msg.proposalId : '';
+        const res = this.orchestrator.confirmMemoryProposal(proposalId, resolvedActive);
+        this.postProjectMemoryFeedback(
+          res.ok,
+          res.ok ? 'Confirmed and saved to project memory.' : res.error
+        );
+        break;
+      }
+    }
+    this.pushStateOnly();
   }
 
   private async handleOpenFileRef(msg: any): Promise<void> {
@@ -1202,6 +1332,15 @@ export class AgentBridgeSidebarProvider implements vscode.WebviewViewProvider {
       case 'resetPrompt': {
         const role = String(msg.role) as AgentPromptRole;
         await vscode.commands.executeCommand('agentbridge.resetPrompt', role);
+        break;
+      }
+      case 'addMemoryEntry':
+      case 'updateMemoryEntry':
+      case 'deleteMemoryEntry':
+      case 'clearProjectMemory':
+      case 'confirmMemoryProposal':
+      case 'dismissMemoryProposal': {
+        await this.handleProjectMemoryMessage(msg);
         break;
       }
       case 'sendPrompt': {

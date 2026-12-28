@@ -10,6 +10,7 @@ import {
   type IHeliumDriver,
 } from '../src/orchestrator/stateMachine.js';
 import { ChatSessionStore } from '../src/sessions/chatSessionStore.js';
+import { ProjectMemoryStore } from '../src/sessions/projectMemory.js';
 import { TelemetryStore } from '../src/telemetry/store.js';
 import type {
   AstraTurnOutput,
@@ -3019,6 +3020,197 @@ test('Confirmed Codex exhaustion/block skips alternate Codex throttle planner (s
       { model: 'gpt-6.2-sol', effort: 'high' },
       { model: 'gpt-6.3-astra', effort: 'medium' },
     ]);
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Project memory and task record continuity survive reviewer cross-family failover and follow-up fallback', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-mem-failover-'));
+  const store = new TelemetryStore(tmpDir);
+  const projectMemory = new ProjectMemoryStore(tmpDir);
+  projectMemory.addEntry(tmpDir, {
+    category: 'decision',
+    text: 'Do not break public CLI flags.',
+  });
+
+  const reviewPrompts: string[] = [];
+  let sonnetHit = false;
+  let neonCallCount = 0;
+
+  const usageManager = new ActiveUsageManager(
+    {
+      readCodexRateLimits: async () => ({
+        ordinaryUsageAllowed: true,
+        planType: 'plus',
+        primaryUsedPct: 10,
+        primaryWindowMins: 300,
+        primaryResetsAtUnix: null,
+        secondaryUsedPct: 10,
+        secondaryWindowMins: 10080,
+        secondaryResetsAtUnix: null,
+      }),
+      readAntigravityUsage: async () => [
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { id: '3p-5h', name: '', window: '5h', remaining_fraction: 0.9 },
+            { id: '3p-weekly', name: '', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { id: 'gemini-5h', name: '', window: '5h', remaining_fraction: 0.9 },
+            { id: 'gemini-weekly', name: '', window: 'weekly', remaining_fraction: 0.9 },
+          ],
+        },
+      ],
+    }
+  );
+
+  const codex: ICodexDriver = {
+    async listModels() {
+      return [];
+    },
+    async startThread() {
+      return 'astra-mf';
+    },
+    async runTurn<T>() {
+      const out: AstraTurnOutput = {
+        mode: 'delegate_to_helium',
+        chat_response: 'Delegating.',
+        delegation: {
+          task_title: 'Preserve CLI flags',
+          review_needed: true,
+          review_reason: 'Public contract.',
+          helium_instructions: {
+            objective: 'Add new option without removing old flags.',
+            target_files: ['src/cli.ts'],
+            invariants_to_preserve: ['Keep --verbose'],
+            verification_commands: ['npm test'],
+          },
+          sol_verification: {
+            effort: 'medium',
+            must_verify: ['Legacy flags still parse'],
+            summary_instructions: 'Summarize.',
+          },
+        },
+      };
+      return { turnId: 'a1', rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const helium: IHeliumDriver = {
+    async listModels() {
+      return [
+        { id: 'gemini-helium-high', displayName: 'Helium High', provider: 'antigravity' },
+        { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 Medium', provider: 'antigravity' },
+        { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon Medium', provider: 'antigravity' },
+      ];
+    },
+    async runHelium() {
+      return {
+        conversationId: 'h-mf',
+        status: 'SUCCESS',
+        responseText: 'Implemented flag. npm test passed.',
+        durationSeconds: 1,
+        stepsSummary: [],
+      };
+    },
+    async runReview<T>(opts: any) {
+      reviewPrompts.push(opts.prompt);
+      if (opts.model.includes('sonnet')) {
+        sonnetHit = true;
+        throw new QuotaExhaustedError({
+          poolId: 'antigravity_claude',
+          provider: 'antigravity',
+          reason: '429 rate limit exceeded',
+          resetsAtIso: null,
+          retryAfterMs: 60_000,
+        });
+      }
+      neonCallCount += 1;
+      if (neonCallCount === 1) {
+        const reject = makeRejectVerdict('Legacy --verbose dropped');
+        return {
+          conversationId: 'neon-mf-1',
+          rawText: JSON.stringify(reject),
+          parsed: reject as T,
+          durationSeconds: 1,
+          totalTokens: 10,
+        };
+      }
+      return {
+        conversationId: 'neon-mf-1',
+        rawText: 'Verified --verbose was dropped in parser.',
+        parsed: 'Verified --verbose was dropped in parser.' as T,
+        durationSeconds: 1,
+        totalTokens: 10,
+      };
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex,
+    helium,
+    telemetry: store,
+    usageManager,
+    projectMemoryStore: projectMemory,
+    getPrompt: (role) => (role === 'reviewer' ? 'SHARED-FAILOVER-REVIEWER-RULES' : role.toUpperCase()),
+    getDiscoveredModels: () => ({
+      codexModels: [{ id: 'gpt-6.2-sol', displayName: 'Sol', provider: 'codex' }],
+      heliumModels: [
+        { id: 'gemini-helium-high', displayName: 'Helium High', provider: 'antigravity' },
+        { id: 'claude-sonnet-5-5-medium', displayName: 'Claude Sonnet 5.5 Medium', provider: 'antigravity' },
+        { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon Medium', provider: 'antigravity' },
+      ],
+    }),
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({
+        cwd,
+        isGitRepo: true,
+        hasHeadCommit: true,
+        fileDigests: new Map(),
+        hadDirtyFiles: false,
+      }),
+      captureDelta: async () => ({
+        changedFiles: ['src/cli.ts'],
+        statusShort: 'M src/cli.ts',
+        diffText: '+option',
+        untrackedSnapshots: [],
+        hadPreExistingDirtyFiles: false,
+      }),
+    },
+  });
+
+  try {
+    await orch.handleUserPrompt('Add CLI flag', tmpDir);
+    assert.equal(sonnetHit, true);
+    assert.equal(orch.getStateSnapshot().phase, 'awaiting_intervention');
+    // Both attempted Sonnet and Neon failover received the exact same shared reviewer prompt
+    assert.ok(reviewPrompts[0].startsWith('SHARED-FAILOVER-REVIEWER-RULES'));
+    assert.ok(reviewPrompts[1].startsWith('SHARED-FAILOVER-REVIEWER-RULES'));
+    // Neon failover received project memory, acceptance criteria, and helium_reported test provenance
+    assert.ok(reviewPrompts[1].includes('Do not break public CLI flags.'));
+    assert.ok(reviewPrompts[1].includes('Legacy flags still parse'));
+    assert.ok(reviewPrompts[1].includes('helium_reported'));
+
+    // Follow-up also receives quoted project memory + finding continuity + read-only Q&A framing
+    await orch.handleIntervention('sol', 'Why did it fail?');
+    assert.ok(reviewPrompts[2].includes('Do not break public CLI flags.'));
+    assert.ok(reviewPrompts[2].includes('Legacy --verbose dropped'));
+    assert.match(reviewPrompts[2], /Read-Only Q&A/i);
   } finally {
     orch.dispose();
     store.dispose();

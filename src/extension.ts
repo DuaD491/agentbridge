@@ -34,6 +34,7 @@ import {
   PromptStore,
 } from './prompts/promptStore.js';
 import { ChatSessionStore } from './sessions/chatSessionStore.js';
+import { ProjectMemoryStore } from './sessions/projectMemory.js';
 import {
   normalizeVoiceLanguage,
   normalizeVoiceMaxDuration,
@@ -129,6 +130,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const promptStore = new PromptStore(storagePath);
   promptStore.ensureFiles();
   const sessionStore = new ChatSessionStore(storagePath);
+  const projectMemoryStore = new ProjectMemoryStore(storagePath);
 
   const usageManager = new ActiveUsageManager({
     readCodexRateLimits: () => codexClient.readRateLimits(),
@@ -144,6 +146,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     telemetry: telemetryStore,
     usageManager,
     sessionStore,
+    projectMemoryStore,
     getConfig: readBridgeConfig,
     getDiscoveredModels: () => ({
       codexModels: cachedCodexModels,

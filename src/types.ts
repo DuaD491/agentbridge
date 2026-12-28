@@ -295,6 +295,157 @@ export interface ActiveTaskContext {
   revisionCount: number;
 }
 
+export type ProjectMemoryCategory =
+  | 'requirement'
+  | 'decision'
+  | 'convention'
+  | 'verification_command';
+
+export interface ProjectMemoryEntry {
+  id: string;
+  category: ProjectMemoryCategory;
+  text: string;
+  source: 'user' | 'proposal_confirmed';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectMemoryWorkspaceRecord {
+  workspaceKey: string;
+  workspacePath: string;
+  entries: ProjectMemoryEntry[];
+  updatedAt: string;
+}
+
+export interface PendingMemoryProposal {
+  id: string;
+  workspacePath: string;
+  action: 'add' | 'replace';
+  category: ProjectMemoryCategory;
+  text: string;
+  targetEntryId?: string;
+  reason?: string;
+  proposedBy: 'astra' | 'reviewer' | 'helium';
+  createdAt: string;
+}
+
+export type TaskLifecycleStatus =
+  | 'planning'
+  | 'implementing'
+  | 'reviewing'
+  | 'awaiting_intervention'
+  | 'approved_first_pass'
+  | 'approved_after_revisions'
+  | 'completed_no_review'
+  | 'overridden'
+  | 'aborted'
+  | 'interrupted';
+
+export type FindingStatus = 'open' | 'addressed_claimed' | 'resolved' | 'overridden' | 'superseded';
+
+export interface TaskDecisionEntry {
+  at: string;
+  source: 'astra' | 'user' | 'reviewer' | 'system';
+  summary: string;
+}
+
+export interface TaskTestEvidenceEntry {
+  at: string;
+  attemptNumber: number;
+  provenance: 'helium_reported' | 'reviewer_verified' | 'not_run' | 'unknown';
+  commandOrSummary: string;
+  outcome: 'passed' | 'failed' | 'unverified';
+}
+
+export interface TaskReviewFindingRecord {
+  id: string;
+  attemptNumber: number;
+  reviewerLabel: string;
+  gravity: IssueGravity;
+  category: IssueCategory;
+  subcategory: IssueSubcategory;
+  file: string;
+  startLine: number;
+  endLine: number;
+  whyItMatters: string;
+  suggestedFix: string;
+  status: FindingStatus;
+  resolutionNote?: string;
+}
+
+export interface TaskFixEntry {
+  at: string;
+  attemptNumber: number;
+  modelId: string;
+  status: 'SUCCESS' | 'FAILED' | 'INTERRUPTED';
+  provenance: 'helium_reported';
+  summary: string;
+  changedFiles: string[];
+  hadQuotaFallback?: boolean;
+}
+
+export interface TaskReviewPassSummary {
+  attemptNumber: number;
+  at: string;
+  reviewerFamily: ReviewerFamily;
+  reviewerModelId: string;
+  reviewerLabel: string;
+  effort: string;
+  approved: boolean;
+  maxGravity: MaxGravity;
+  headline: string | null;
+  diffTruncated?: boolean;
+  changedFiles: string[];
+  usedQuotaFallback?: boolean;
+  provenance: 'reviewer_verified';
+}
+
+export interface TaskRecord {
+  taskId: string;
+  workspacePath: string;
+  title: string;
+  status: TaskLifecycleStatus;
+  createdAt: string;
+  updatedAt: string;
+  originalUserPrompt: string;
+  currentRequest: string;
+  objective: string;
+  targetFiles: string[];
+  invariants: string[];
+  verificationCommands: string[];
+  acceptanceCriteria: string[];
+  reviewDecision: EffectiveReviewDecision;
+  revisionCount: number;
+  decisions: TaskDecisionEntry[];
+  changedFiles: string[];
+  testEvidence: TaskTestEvidenceEntry[];
+  findings: TaskReviewFindingRecord[];
+  fixes: TaskFixEntry[];
+  reviewPasses: TaskReviewPassSummary[];
+  lastVerdictSummary: string | null;
+  lastDiffPreview: string | null;
+  evidenceFreshness: 'fresh_diff_attached' | 'prior_session_snapshot' | 'no_diff_yet';
+  heliumConversationId: string | null;
+  lastReviewerProvider: 'codex' | 'antigravity' | null;
+  lastReviewerFamily: ReviewerFamily | null;
+  lastReviewerModelId: string | null;
+  lastReviewerDisplayLabel: string | null;
+  lastSolThreadId: string | null;
+  lastAgyReviewConversationId: string | null;
+  interruptedByReload?: boolean;
+}
+
+export interface TaskHistorySummaryItem {
+  taskId: string;
+  title: string;
+  status: TaskLifecycleStatus;
+  revisionCount: number;
+  changedFilesCount: number;
+  openFindingsCount: number;
+  updatedAt: string;
+  interruptedByReload: boolean;
+}
+
 export interface SessionUsageRecord {
   id: string;
   workspacePath: string;

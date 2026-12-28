@@ -1125,7 +1125,7 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     <button class="tab-btn active" data-tab="chat">Conversation</button>
     <button class="tab-btn" data-tab="analytics">Logs & Stats</button>
     <button class="tab-btn" data-tab="models">Routing</button>
-    <button class="tab-btn" data-tab="prompts">Prompts</button>
+    <button class="tab-btn" data-tab="prompts">Prompts &amp; Memory</button>
   </div>
 
   <div class="quota-strip">
@@ -1416,7 +1416,28 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
     </div>
     <div id="promptList" style="display:flex;flex-direction:column;gap:6px;"></div>
 
-    <div class="section-title">Current Memory State</div>
+    <div class="section-title" style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+      <span>Shared Project Memory</span>
+      <button class="btn btn-secondary" id="btnClearMemory" style="padding:2px 8px;font-size:10.5px;">Clear</button>
+    </div>
+    <div id="projectMemoryScope" style="font-size:11px;color:var(--muted);margin-bottom:6px;line-height:1.4;">
+      Confirmed durable requirements, decisions, conventions, and verification commands for the current workspace root. Preserved across New Chat.
+    </div>
+    <div id="projectMemoryFeedback" style="font-size:11px;margin-bottom:6px;display:none;"></div>
+    <div id="memoryProposalsBox" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;"></div>
+    <div id="projectMemoryList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;"></div>
+    <div style="display:flex;gap:4px;align-items:stretch;margin-bottom:10px;">
+      <select id="selMemoryCategory" aria-label="Memory category" style="width:112px;flex:0 0 auto;font-size:11px;">
+        <option value="requirement">Requirement</option>
+        <option value="decision">Decision</option>
+        <option value="convention">Convention</option>
+        <option value="verification_command">Verification</option>
+      </select>
+      <input type="text" id="inputMemoryText" aria-label="New project memory entry" placeholder="Add durable note for this workspace..." style="flex:1 1 auto;font-size:11px;" />
+      <button class="btn" id="btnAddMemory" style="padding:3px 9px;font-size:11px;flex:0 0 auto;">Add</button>
+    </div>
+
+    <div class="section-title">Current Memory &amp; Task State</div>
     <div id="memoryBox" style="font-size:11.5px;line-height:1.55;"></div>
   </div>
 
@@ -3314,6 +3335,21 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       });
     }
 
+    let editingMemoryEntryId = null;
+
+    function showProjectMemoryFeedback(ok, message) {
+      const el = document.getElementById('projectMemoryFeedback');
+      if (!el) return;
+      if (!message) {
+        el.style.display = 'none';
+        el.textContent = '';
+        return;
+      }
+      el.style.display = 'block';
+      el.style.color = ok ? '#3fb950' : '#f85149';
+      el.textContent = String(message);
+    }
+
     function renderPromptsAndMemory() {
       if (!latestState) return;
       const listEl = document.getElementById('promptList');
@@ -3335,14 +3371,168 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
       listEl.querySelectorAll('.reset-prompt-btn').forEach((b) => b.addEventListener('click', () =>
         vscode.postMessage({ type: 'resetPrompt', role: b.getAttribute('data-role') })));
 
+      const pm = latestState.projectMemory || { resolved: false, workspacePath: null, entries: [], pendingProposals: [] };
+      const scopeEl = document.getElementById('projectMemoryScope');
+      const proposalsEl = document.getElementById('memoryProposalsBox');
+      const memListEl = document.getElementById('projectMemoryList');
+      const btnAdd = document.getElementById('btnAddMemory');
+      const btnClear = document.getElementById('btnClearMemory');
+      const inputText = document.getElementById('inputMemoryText');
+      const catSel = document.getElementById('selMemoryCategory');
+
+      const pmResolved = Boolean(pm.resolved && pm.workspacePath);
+      if (scopeEl) {
+        scopeEl.innerHTML = pmResolved
+          ? 'Scoped to <code>' + escapeHtml(pm.workspacePath) + '</code>. Confirmed durable notes only; preserved across New Chat.'
+          : 'No resolved workspace root — project memory is disabled and will not be injected.';
+      }
+      if (btnAdd) btnAdd.disabled = !pmResolved;
+      if (btnClear) btnClear.disabled = !pmResolved || !pm.entries || pm.entries.length === 0;
+      if (inputText) inputText.disabled = !pmResolved;
+      if (catSel) catSel.disabled = !pmResolved;
+
+      const catLabels = {
+        requirement: 'Requirement',
+        decision: 'Decision',
+        convention: 'Convention',
+        verification_command: 'Verification',
+      };
+
+      const pending = Array.isArray(pm.pendingProposals) ? pm.pendingProposals : [];
+      if (proposalsEl) {
+        if (pending.length === 0) {
+          proposalsEl.innerHTML = '';
+        } else {
+          proposalsEl.innerHTML = pending.map((prop) =>
+            '<div class="prompt-vault-card" style="margin-bottom:0;border-left:3px solid #e3b341;">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">' +
+                '<span class="pill">' + escapeHtml((catLabels[prop.category] || prop.category) + ' • pending confirmation') + '</span>' +
+                '<span style="font-size:10px;color:var(--muted);">' + escapeHtml(prop.action || 'add') + '</span>' +
+              '</div>' +
+              '<div style="font-size:11.5px;margin-top:4px;line-height:1.4;">' + escapeHtml(prop.text) + '</div>' +
+              (prop.reason ? '<div style="font-size:10.5px;color:var(--muted);margin-top:2px;">' + escapeHtml(prop.reason) + '</div>' : '') +
+              '<div style="display:flex;gap:5px;margin-top:6px;">' +
+                '<button class="btn confirm-mem-prop-btn" data-id="' + escapeHtml(prop.id) + '" style="padding:2px 8px;font-size:10.5px;">Confirm &amp; Save</button>' +
+                '<button class="btn btn-secondary dismiss-mem-prop-btn" data-id="' + escapeHtml(prop.id) + '" style="padding:2px 8px;font-size:10.5px;">Dismiss</button>' +
+              '</div>' +
+            '</div>'
+          ).join('');
+          proposalsEl.querySelectorAll('.confirm-mem-prop-btn').forEach((b) => b.addEventListener('click', () =>
+            vscode.postMessage({ type: 'confirmMemoryProposal', proposalId: b.getAttribute('data-id'), workspacePath: pm.workspacePath })));
+          proposalsEl.querySelectorAll('.dismiss-mem-prop-btn').forEach((b) => b.addEventListener('click', () =>
+            vscode.postMessage({ type: 'dismissMemoryProposal', proposalId: b.getAttribute('data-id') })));
+        }
+      }
+
+      const entries = Array.isArray(pm.entries) ? pm.entries : [];
+      if (memListEl) {
+        if (!pmResolved) {
+          memListEl.innerHTML = '';
+        } else if (entries.length === 0) {
+          memListEl.innerHTML = '<div style="color:var(--muted);font-size:11px;">No confirmed project memory entries yet for this workspace.</div>';
+        } else {
+          memListEl.innerHTML = entries.map((e) => {
+            if (editingMemoryEntryId === e.id) {
+              return '<div class="prompt-vault-card" style="margin-bottom:0;">' +
+                '<div style="display:flex;gap:4px;margin-bottom:5px;">' +
+                  '<select class="edit-mem-cat" data-id="' + escapeHtml(e.id) + '" style="width:110px;font-size:11px;">' +
+                    '<option value="requirement"' + (e.category === 'requirement' ? ' selected' : '') + '>Requirement</option>' +
+                    '<option value="decision"' + (e.category === 'decision' ? ' selected' : '') + '>Decision</option>' +
+                    '<option value="convention"' + (e.category === 'convention' ? ' selected' : '') + '>Convention</option>' +
+                    '<option value="verification_command"' + (e.category === 'verification_command' ? ' selected' : '') + '>Verification</option>' +
+                  '</select>' +
+                  '<input type="text" class="edit-mem-text" data-id="' + escapeHtml(e.id) + '" value="' + escapeHtml(e.text) + '" style="flex:1;font-size:11px;" />' +
+                '</div>' +
+                '<div style="display:flex;gap:5px;">' +
+                  '<button class="btn save-mem-btn" data-id="' + escapeHtml(e.id) + '" style="padding:2px 8px;font-size:10.5px;">Save</button>' +
+                  '<button class="btn btn-secondary cancel-mem-btn" style="padding:2px 8px;font-size:10.5px;">Cancel</button>' +
+                '</div>' +
+              '</div>';
+            }
+            return '<div class="prompt-vault-card" style="margin-bottom:0;">' +
+              '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">' +
+                '<span class="pill">' + escapeHtml(catLabels[e.category] || e.category) + '</span>' +
+                '<div style="display:flex;gap:4px;">' +
+                  '<button class="btn btn-secondary edit-mem-btn" data-id="' + escapeHtml(e.id) + '" style="padding:1px 6px;font-size:10px;">Edit</button>' +
+                  '<button class="btn btn-secondary del-mem-btn" data-id="' + escapeHtml(e.id) + '" style="padding:1px 6px;font-size:10px;">Delete</button>' +
+                '</div>' +
+              '</div>' +
+              '<div style="font-size:11.5px;margin-top:4px;line-height:1.4;">' + escapeHtml(e.text) + '</div>' +
+            '</div>';
+          }).join('');
+          memListEl.querySelectorAll('.edit-mem-btn').forEach((b) => b.addEventListener('click', () => {
+            editingMemoryEntryId = b.getAttribute('data-id');
+            renderPromptsAndMemory();
+          }));
+          memListEl.querySelectorAll('.del-mem-btn').forEach((b) => b.addEventListener('click', () =>
+            vscode.postMessage({ type: 'deleteMemoryEntry', entryId: b.getAttribute('data-id'), workspacePath: pm.workspacePath })));
+          memListEl.querySelectorAll('.cancel-mem-btn').forEach((b) => b.addEventListener('click', () => {
+            editingMemoryEntryId = null;
+            renderPromptsAndMemory();
+          }));
+          memListEl.querySelectorAll('.save-mem-btn').forEach((b) => b.addEventListener('click', () => {
+            const id = b.getAttribute('data-id');
+            const textInput = memListEl.querySelector('.edit-mem-text');
+            const catInput = memListEl.querySelector('.edit-mem-cat');
+            const nextText = textInput ? textInput.value.trim() : '';
+            if (!nextText) return;
+            editingMemoryEntryId = null;
+            vscode.postMessage({
+              type: 'updateMemoryEntry',
+              entryId: id,
+              category: catInput ? catInput.value : undefined,
+              text: nextText,
+              workspacePath: pm.workspacePath,
+            });
+          }));
+        }
+      }
+
       const m = latestState.orchestrator.memory || {};
       const row = (k, v) => '<div><span style="color:var(--muted);">' + escapeHtml(k) + ':</span> ' + v + '</div>';
+      const taskHist = Array.isArray(m.taskHistory) ? m.taskHistory : [];
+      const latestTaskLine = taskHist.length > 0
+        ? escapeHtml(taskHist[0].title) + ' (<code>' + escapeHtml(taskHist[0].status) + '</code>' +
+          (taskHist[0].interruptedByReload ? ', not auto-resumed' : '') +
+          (taskHist[0].openFindingsCount > 0 ? ', ' + taskHist[0].openFindingsCount + ' open finding(s)' : '') +
+          ')'
+        : 'none in this chat';
       document.getElementById('memoryBox').innerHTML =
         row('Astra thread', m.astraThreadId ? '<code>' + escapeHtml(m.astraThreadId.slice(0, 13)) + '</code> (keeps full chat history)' : 'none yet — starts on first message') +
         (m.astraPromptStale ? row('Astra prompt', '<strong style="color:#e3b341;">edited — start a New Session to apply</strong>') : '') +
         row('Pending sync notes for Astra', String(m.pendingAstraSyncNotes || 0)) +
+        row('Tasks in this chat', String(taskHist.length) + ' — latest: ' + latestTaskLine) +
         row('Helium conversation (current task)', m.heliumConversationId ? '<code>' + escapeHtml(m.heliumConversationId.slice(0, 13)) + '</code>' : 'none') +
         row('Reviewer conversation (current task)', m.reviewerConversationId ? '<code>' + escapeHtml(String(m.reviewerConversationId).slice(0, 13)) + '</code>' : 'none');
+    }
+
+    const addMemBtnEl = document.getElementById('btnAddMemory');
+    if (addMemBtnEl) {
+      addMemBtnEl.addEventListener('click', () => {
+        const pm = latestState?.projectMemory;
+        const textEl = document.getElementById('inputMemoryText');
+        const catEl = document.getElementById('selMemoryCategory');
+        const text = textEl ? textEl.value.trim() : '';
+        if (!pm?.resolved || !pm.workspacePath || !text) return;
+        vscode.postMessage({
+          type: 'addMemoryEntry',
+          workspacePath: pm.workspacePath,
+          category: catEl ? catEl.value : 'requirement',
+          text,
+        });
+        textEl.value = '';
+      });
+    }
+    const clearMemBtnEl = document.getElementById('btnClearMemory');
+    if (clearMemBtnEl) {
+      clearMemBtnEl.addEventListener('click', () => {
+        const pm = latestState?.projectMemory;
+        if (!pm?.resolved || !pm.workspacePath) return;
+        vscode.postMessage({
+          type: 'clearProjectMemory',
+          workspacePath: pm.workspacePath,
+        });
+      });
     }
 
     window.addEventListener('message', (event) => {
@@ -3363,6 +3553,8 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
         handleCopyTimelineMessageResult(msg);
       } else if (msg.type === 'codeBlockActionResult') {
         handleCodeBlockActionResult(msg);
+      } else if (msg.type === 'projectMemoryResult') {
+        showProjectMemoryFeedback(Boolean(msg.ok), msg.message || '');
       } else if (msg.type === 'voiceState') {
         const prevPhase = latestVoiceState?.phase;
         latestVoiceState = msg.voice || null;

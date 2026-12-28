@@ -25,6 +25,7 @@ import {
   ICodexDriver,
   IHeliumDriver,
 } from '../src/orchestrator/stateMachine.js';
+import { ProjectMemoryStore } from '../src/sessions/projectMemory.js';
 import { TelemetryStore } from '../src/telemetry/store.js';
 import type { AstraTurnOutput, DiscoveredModel, SolVerdictOutput } from '../src/types.js';
 import {
@@ -1497,6 +1498,228 @@ test('Configurable Astra throttle planner switches to gpt-6.2-sol high at reserv
     assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.2-sol' && t.effort === 'high' && t.stage === 'astra_planning'));
     assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.2-sol' && t.effort === 'high' && t.stage === 'astra_escalation'));
     assert.ok(planningTurns.some((t) => t.model_id === 'gpt-6.3-astra' && t.effort === 'medium' && t.stage === 'astra_planning'));
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Role-specific task context projection, reviewer continuity across revisions, skipped review record, and expired Astra thread recovery', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-ctx-proj-'));
+  const store = new TelemetryStore(tmpDir);
+  const projectMemory = new ProjectMemoryStore(tmpDir);
+  projectMemory.addEntry(tmpDir, {
+    category: 'convention',
+    text: 'Always use strict TypeScript and run npm test.',
+  });
+
+  const astraPrompts: string[] = [];
+  const heliumPrompts: string[] = [];
+  const reviewPrompts: string[] = [];
+  let reviewPass = 0;
+  let astraTurn = 0;
+  let expireAstraOnce = false;
+  let astraThreadStarts = 0;
+
+  const codex: ICodexDriver = {
+    async listModels() {
+      return [];
+    },
+    async startThread(opts) {
+      if (!opts.ephemeral) {
+        astraThreadStarts += 1;
+        return `astra-th-${astraThreadStarts}`;
+      }
+      return `sol-th-${Date.now()}-${Math.random()}`;
+    },
+    isThreadLoaded() {
+      return !expireAstraOnce;
+    },
+    async resumeThread() {
+      expireAstraOnce = false;
+      throw new Error('thread not found: expired');
+    },
+    async runTurn<T>(opts: any) {
+      if (opts.outputSchema === (SOL_VERDICT_JSON_SCHEMA as any)) {
+        reviewPrompts.push(opts.text);
+        reviewPass += 1;
+        const verdict: SolVerdictOutput =
+          reviewPass === 1
+            ? {
+                approved: false,
+                max_gravity: 'high',
+                final_user_response: null,
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: 'Missing null guard in handler',
+                issues: [
+                  {
+                    id: 'iss-null-1',
+                    gravity: 'high',
+                    category: 'future_landmine',
+                    subcategory: 'logic_bug',
+                    file: 'src/handler.ts',
+                    start_line: 12,
+                    end_line: 14,
+                    why_it_matters: 'Crashes on undefined input.',
+                    suggested_fix: 'Check for null/undefined before dereferencing.',
+                  },
+                ],
+              }
+            : {
+                approved: true,
+                max_gravity: 'none',
+                final_user_response: 'Verified null guard and approved.',
+                docs_updated: [],
+                optional_low_notes: [],
+                rejection_headline: null,
+                issues: [],
+              };
+        return { turnId: `r-${reviewPass}`, rawText: JSON.stringify(verdict), parsed: verdict as T, durationMs: 5 };
+      }
+
+      astraPrompts.push(opts.text);
+      astraTurn += 1;
+      const out: AstraTurnOutput =
+        astraTurn === 1
+          ? {
+              mode: 'delegate_to_helium',
+              chat_response: 'Delegating handler update.',
+              delegation: {
+                task_title: 'Fix handler safety',
+                review_needed: true,
+                review_reason: 'Logic bug risk',
+                helium_instructions: {
+                  objective: 'Handle missing payloads cleanly.',
+                  target_files: ['src/handler.ts'],
+                  invariants_to_preserve: ['Keep exported signature'],
+                  verification_commands: ['npm test'],
+                },
+                sol_verification: {
+                  effort: 'medium',
+                  must_verify: ['Null input returns 400'],
+                  summary_instructions: 'Summarize change.',
+                },
+              },
+            }
+          : astraTurn === 2
+            ? {
+                mode: 'delegate_to_helium',
+                chat_response: 'Small doc tweak without review.',
+                delegation: {
+                  task_title: 'Update comment',
+                  review_needed: false,
+                  review_reason: 'Single comment edit.',
+                  helium_instructions: {
+                    objective: 'Clarify comment.',
+                    target_files: ['src/handler.ts'],
+                    invariants_to_preserve: [],
+                    verification_commands: [],
+                  },
+                  sol_verification: {
+                    effort: 'low',
+                    must_verify: [],
+                    summary_instructions: 'Summarize.',
+                  },
+                },
+              }
+            : {
+                mode: 'chat_only',
+                chat_response: 'Recovered with full task history.',
+                delegation: null,
+              };
+      return { turnId: `a-${astraTurn}`, rawText: JSON.stringify(out), parsed: out as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const helium: IHeliumDriver = {
+    async listModels() {
+      return [];
+    },
+    async runHelium(opts) {
+      heliumPrompts.push(opts.prompt);
+      const pass = heliumPrompts.length;
+      return {
+        conversationId: `h-${pass}`,
+        status: 'SUCCESS',
+        responseText: pass === 1 ? 'Updated handler. Did not run tests yet.' : 'Added null guard. npm test passed (exit code 0).',
+        durationSeconds: 1,
+        stepsSummary: [],
+      };
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex,
+    helium,
+    telemetry: store,
+    projectMemoryStore: projectMemory,
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({
+        cwd,
+        isGitRepo: true,
+        hasHeadCommit: true,
+        fileDigests: new Map(),
+        hadDirtyFiles: false,
+      }),
+      captureDelta: async () => ({
+        changedFiles: ['src/handler.ts'],
+        statusShort: 'M src/handler.ts',
+        diffText: '+if (!input) return 400;',
+        untrackedSnapshots: [],
+        hadPreExistingDirtyFiles: false,
+      }),
+    },
+  });
+
+  try {
+    await orch.handleUserPrompt('Harden handler', tmpDir);
+
+    // Astra received project memory framed as subordinate quoted data
+    assert.ok(astraPrompts[0].includes('Quoted Stored Data (Subordinate to Current User Instructions'));
+    assert.ok(astraPrompts[0].includes('Always use strict TypeScript and run npm test.'));
+
+    // Helium pass 1 received project memory + requirements
+    assert.ok(heliumPrompts[0].includes('Always use strict TypeScript and run npm test.'));
+    assert.ok(heliumPrompts[0].includes('Handle missing payloads cleanly.'));
+
+    // Reviewer pass 1 received acceptance criteria, test provenance (not_run), and fresh-evidence rule
+    assert.ok(reviewPrompts[0].includes('Always use strict TypeScript and run npm test.'));
+    assert.ok(reviewPrompts[0].includes('Null input returns 400'));
+    assert.ok(reviewPrompts[0].includes('not_run'));
+    assert.ok(reviewPrompts[0].includes('never substitute for checking the latest workspace evidence') || reviewPrompts[0].includes('Never let a remembered approval substitute for checking the latest workspace evidence'));
+
+    // Revise via Helium -> pass 2 gets actionable open finding & reviewer pass 2 sees addressed_claimed + helium_reported test
+    await orch.handleIntervention('helium', 'Guard null explicitly');
+    assert.ok(heliumPrompts[1].includes('[open]'));
+    assert.ok(heliumPrompts[1].includes('Crashes on undefined input.'));
+    assert.ok(reviewPrompts[1].includes('[addressed_claimed]'));
+    assert.ok(reviewPrompts[1].includes('helium_reported'));
+    assert.ok(reviewPrompts[1].includes('Missing null guard in handler'));
+
+    // Skipped review task records completed_no_review in task history
+    await orch.handleUserPrompt('Tweak comment', tmpDir);
+    const histAfterSkip = orch.getStateSnapshot().memory.taskHistory;
+    assert.equal(histAfterSkip[0].status, 'completed_no_review');
+    assert.equal(histAfterSkip[1].status, 'approved_after_revisions');
+
+    // Simulate expired Astra thread -> recreated thread STILL gets project memory + task overview + decisions
+    expireAstraOnce = true;
+    await orch.handleUserPrompt('What did we finish?', tmpDir);
+    assert.equal(astraThreadStarts, 2);
+    assert.ok(astraPrompts[2].includes('Always use strict TypeScript and run npm test.'));
+    assert.ok(astraPrompts[2].includes('Fix handler safety'));
+    assert.ok(astraPrompts[2].includes('Guard null explicitly'));
+    assert.ok(astraPrompts[2].includes('Update comment'));
   } finally {
     orch.dispose();
     store.dispose();

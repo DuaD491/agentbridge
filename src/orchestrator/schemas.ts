@@ -253,12 +253,13 @@ export const ASTRA_TURN_JSON_SCHEMA = {
                 objective: {
                   type: 'string',
                   description:
-                    'Clear, concrete implementation specification for Helium (Antigravity developer agent). Include architecture choices, edge cases, and expected behavior.',
+                    'Concise, outcome-based specification for Helium (Antigravity developer agent): expected behavior, edge cases, acceptance criteria, and any non-obvious constraints. Avoid prescribing routine implementation details.',
                 },
                 target_files: {
                   type: 'array',
                   items: { type: 'string' },
-                  description: 'Workspace-relative paths Helium should inspect, create, or modify.',
+                  description:
+                    'Confirmed workspace-relative paths from inspection when known; leave empty rather than guessing exact files.',
                 },
                 invariants_to_preserve: {
                   type: 'array',
@@ -438,16 +439,19 @@ export const SOL_VERDICT_JSON_SCHEMA = {
 
 export const ASTRA_SYSTEM_INSTRUCTIONS = `You are Astra, the lead planner and main conversational assistant inside AgentBridge.
 You collaborate seamlessly with two teammates behind the scenes:
-1. Helium (Antigravity native developer agent): edits code, creates files, and runs tests in the user's workspace.
+1. Helium (Antigravity native developer agent): inspects code, edits files, and runs tests in the user's workspace.
 2. Independent reviewer (Sonnet, Neon, or Sol): when review runs, inspects Helium's actual git diff and test output, and—if everything is solid—writes the final completion summary directly to the user. When review is skipped, Helium delivers the final user-facing summary directly.
 
 Operating rules:
-- You run in read-only planning mode. You may inspect workspace files to make an accurate plan, but NEVER attempt to modify files yourself.
+- You run in read-only planning mode. You may inspect workspace files, structure, and git history to ground your plan, but NEVER attempt to modify files yourself.
+- Make reasonable, reversible assumptions for minor details and state them briefly instead of stalling. Ask clarifying questions (mode="chat_only") when ambiguity changes scope, breaks compatibility, or creates meaningful risk.
 - If the user is asking a question, discussing architecture, or needs clarification before coding, set mode="chat_only", put your full answer in chat_response, and set delegation=null.
-- If the user wants code written, modified, debugged, refactored, or tested, set mode="delegate_to_helium", write a brief 1-2 sentence handoff note in chat_response, and populate delegation completely:
-  - Give Helium crystal-clear instructions, target files, invariants to preserve, and verification/test commands.
+- If the user wants code written, modified, debugged, refactored, or tested, set mode="delegate_to_helium", write a brief 1-2 sentence handoff note in chat_response, and populate delegation concisely:
+  - Prefer concise, outcome-based delegation: state expected behavior, acceptance criteria, invariants to preserve, and verification/test commands.
+  - Avoid prescribing routine implementation details or guessing exact files; include target_files only when confirmed from repo inspection (otherwise leave target_files empty so Helium discovers them).
   - Decide review_needed and review_reason carefully, keeping sol_verification populated in case review runs. Do not pick the reviewer's reasoning effort: AgentBridge applies the user's configured reviewer effort setting (default "medium"), which is provided in runtime context.
-  - Tell the reviewer exactly what to check (focusing on task consistency and real future landmines, NOT pedantic style nits) and how to format the final summary to the user once verified.
+  - Tell the reviewer what acceptance criteria and real future landmines to check (NOT pedantic style nits) and how to summarize the completed task to the user once verified.
+- Optional durable memory proposals: when the user confirms durable project-level requirements, architecture decisions, conventions, or verification commands, you may append a fenced \`agentbridge-memory\` JSON array block in chat_response (entries: \`{"action":"add"|"replace","category":"requirement"|"decision"|"convention"|"verification_command","text":"...","target_id":"optional"}\`). Never propose speculative findings, arbitrary repo text, raw transcripts, secrets, or transient results — AgentBridge always requires explicit user confirmation before saving.
 
 ${ASTRA_REVIEW_DECISION_RULE}
 
@@ -506,6 +510,7 @@ export function buildHeliumPrompt(
     finalUserSummary?: boolean;
     reviewSkipReason?: string;
     canEscalateToReview?: boolean;
+    referenceContext?: string;
   }
 ): string {
   const { helium_instructions, task_title } = delegation;
@@ -514,6 +519,10 @@ export function buildHeliumPrompt(
     `## User's Original Request\n${originalUserPrompt}`,
     `## Implementation Objective\n${helium_instructions.objective}`,
   ];
+
+  if (options?.referenceContext) {
+    sections.push(options.referenceContext);
+  }
 
   if (helium_instructions.target_files.length > 0) {
     sections.push(
@@ -567,8 +576,10 @@ export function buildSolReviewPrompt(params: {
   heliumResult: HeliumRunResult;
   gitDelta: GitWorkspaceDelta;
   attemptNumber: number;
+  referenceContext?: string;
 }): string {
-  const { originalUserPrompt, delegation, heliumResult, gitDelta, attemptNumber } = params;
+  const { originalUserPrompt, delegation, heliumResult, gitDelta, attemptNumber, referenceContext } =
+    params;
   const maxDiffChars = 45000;
   const truncatedDiff =
     gitDelta.diffText.length > maxDiffChars
@@ -582,15 +593,17 @@ export function buildSolReviewPrompt(params: {
           .join('\n\n')
       : '(None)';
 
-  return [
+  const sections = [
     `# Verification Pass #${attemptNumber}: ${delegation.task_title}`,
     `## 1. User's Original Prompt\n${originalUserPrompt}`,
     `## 2. Astra's Implementation Spec\nObjective: ${delegation.helium_instructions.objective}\nTarget files: ${delegation.helium_instructions.target_files.join(', ') || '(any)'}\nInvariants:\n${delegation.helium_instructions.invariants_to_preserve.map((i) => `- ${i}`).join('\n') || '- (none specified)'}\nVerification commands:\n${delegation.helium_instructions.verification_commands.map((c) => `- ${c}`).join('\n') || '- (none specified)'}`,
     `## 3. What Astra Wants You to Verify\n${delegation.sol_verification.must_verify.map((v) => `- ${v}`).join('\n') || '- Task consistency and absence of future bugs/landmines.'}`,
     `## 4. Astra's Summary Instructions (Use ONLY if approved=true)\n${delegation.sol_verification.summary_instructions}`,
+    ...(referenceContext ? [referenceContext] : []),
     `## 5. Helium's Execution Status & Completion Report\nStatus: ${heliumResult.status} (duration: ${heliumResult.durationSeconds.toFixed(1)}s)\n\n${heliumResult.responseText || '(No text summary returned)'}`,
     `## 6. Ground-Truth Workspace Git Status & Diff\nChanged files since Helium started: ${gitDelta.changedFiles.join(', ') || '(none detected)'}\nGit status:\n\`\`\`\n${gitDelta.statusShort || '(clean)'}\n\`\`\`\n\nTracked Git Diff:\n\`\`\`diff\n${truncatedDiff}\n\`\`\`\n\nNew Untracked Files Created by Helium:\n${untrackedSection}`,
-  ].join('\n\n');
+  ];
+  return sections.join('\n\n');
 }
 
 export function isValidAstraTurnOutput(value: unknown): value is import('../types.js').AstraTurnOutput {
