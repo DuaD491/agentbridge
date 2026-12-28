@@ -1068,7 +1068,14 @@ function loadSidebarProviderClass(vscodeStub: any): any {
       return { normalizeReviewerPriorityOrder: (v: any) => v };
     }
     if (id === '../prompts/promptStore.js') {
-      return { AGENT_PROMPT_LABELS: {}, AGENT_PROMPT_ROLES: [] };
+      return {
+        AGENT_PROMPT_LABELS: {
+          astra: 'Astra — planner & main conversation (Codex)',
+          helium: 'Helium — implementation agent (Antigravity)',
+          reviewer: 'Reviewer — shared verification (Sonnet / Neon / Sol)',
+        },
+        AGENT_PROMPT_ROLES: ['astra', 'helium', 'reviewer'],
+      };
     }
     if (id === './webviewHtml.js') {
       return { buildWebviewHtml: () => '<!DOCTYPE html><html></html>' };
@@ -2388,4 +2395,63 @@ test('AgentBridgeSidebarProvider rejects cross-workspace project memory edits in
     fs.rmSync(repoA, { recursive: true, force: true });
     fs.rmSync(repoB, { recursive: true, force: true });
   }
+});
+
+test('Prompts tab UI & sidebar payload expose only Astra, Helium, and shared Reviewer', () => {
+  const posted: any[] = [];
+  const Provider = loadSidebarProviderClass({
+    workspace: { workspaceFolders: [] },
+    window: {
+      showWarningMessage: async () => undefined,
+      showErrorMessage: () => {},
+    },
+  });
+  const provider = new Provider({
+    extensionUri: { toString: () => 'file:///ext' },
+    orchestrator: {
+      on: () => {},
+      getStateSnapshot: () => ({ sessionId: 's1', timeline: [] }),
+      listSavedSessions: () => [],
+    },
+    telemetry: { getSummary: async () => ({}) },
+    usageManager: { on: () => {} },
+    promptStore: {
+      isCustomized: (role: string) => role === 'reviewer',
+      getPath: (role: string) => `/storage/prompts/${role}.md`,
+    },
+    refreshModels: async () => ({ codexModels: [], heliumModels: [] }),
+    getDiscoveredModels: () => ({ codexModels: [], heliumModels: [] }),
+    startupWarnings: [],
+  });
+
+  provider.resolveWebviewView({
+    webview: {
+      options: {},
+      html: '',
+      onDidReceiveMessage: () => ({ dispose: () => {} }),
+      postMessage: async (msg: any) => {
+        posted.push(msg);
+      },
+    },
+  });
+
+  const stateMsg = posted.find((m) => m.type === 'state');
+  assert.ok(stateMsg);
+  assert.deepEqual(
+    stateMsg.prompts.map((p: any) => p.role),
+    ['astra', 'helium', 'reviewer']
+  );
+  assert.equal(stateMsg.prompts[2].customized, true);
+  assert.equal(stateMsg.prompts[2].path, '/storage/prompts/reviewer.md');
+
+  const { html, byId, sendState } = createWebviewHarness();
+  assert.match(html, /reviewer\.md/);
+  assert.match(html, /shared by Sonnet, Neon, and Sol/i);
+
+  sendState({}, { prompts: stateMsg.prompts });
+  const promptListHtml = byId.get('promptList')!.innerHTML;
+  assert.match(promptListHtml, /data-role="astra"/);
+  assert.match(promptListHtml, /data-role="helium"/);
+  assert.match(promptListHtml, /data-role="reviewer"/);
+  assert.doesNotMatch(promptListHtml, /data-role="(?:sol|sonnet|neon)"/);
 });

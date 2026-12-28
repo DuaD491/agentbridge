@@ -128,7 +128,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const heliumDriver = new AntigravityHeliumDriver(agyBin);
   const telemetryStore = new TelemetryStore(storagePath);
   const promptStore = new PromptStore(storagePath);
-  promptStore.ensureFiles();
+  const promptMigration = promptStore.ensureFiles();
+  const CONFLICT_NOTICE_KEY = 'agentbridge.legacyReviewerPromptConflictNotified';
+  if (
+    promptMigration.status === 'conflict_defaulted' &&
+    !context.globalState.get<boolean>(CONFLICT_NOTICE_KEY, false)
+  ) {
+    void context.globalState.update(CONFLICT_NOTICE_KEY, true);
+    const conflictList = promptMigration.conflictingFiles.join(', ');
+    void vscode.window
+      .showWarningMessage(
+        `AgentBridge now uses one shared Reviewer prompt (reviewer.md). Conflicting custom legacy reviewer prompts (${conflictList}) were preserved in ${promptMigration.promptsDir}. reviewer.md was initialized with the neutral default — copy your preferred custom text into reviewer.md to apply it.`,
+        'Open Reviewer Prompt',
+        'Open Prompts Folder'
+      )
+      .then(async (choice) => {
+        if (choice === 'Open Reviewer Prompt') {
+          await vscode.commands.executeCommand('agentbridge.editPrompt', 'reviewer');
+        } else if (choice === 'Open Prompts Folder') {
+          await vscode.commands.executeCommand('agentbridge.openPromptsFolder');
+        }
+      });
+  }
   const sessionStore = new ChatSessionStore(storagePath);
   const projectMemoryStore = new ProjectMemoryStore(storagePath);
 
@@ -496,8 +517,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           orchestrator.resetSession();
         }
       } else if (AGENT_PROMPT_ROLES.includes(role as AgentPromptRole)) {
+        const label = role === 'reviewer' ? 'Reviewer' : role === 'helium' ? 'Helium' : role;
         vscode.window.setStatusBarMessage(
-          `AgentBridge: ${role} prompt saved — applies from the next run.`,
+          `AgentBridge: ${label} prompt saved — applies from the next run.`,
           4000
         );
       }

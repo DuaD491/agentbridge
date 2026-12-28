@@ -1726,3 +1726,119 @@ test('Role-specific task context projection, reviewer continuity across revision
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Shared reviewer prompt is used by Sol reviews and read-only follow-up Q&A keeps context and framing', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentbridge-shared-sol-followup-'));
+  const store = new TelemetryStore(tmpDir);
+  const solDevInstructions: string[] = [];
+  const followupCalls: Array<{ text: string; allowWorkspaceWrite?: boolean; sandbox?: string }> = [];
+  let lastSandbox = '';
+
+  const mockCodex: ICodexDriver = {
+    async listModels() {
+      return [];
+    },
+    async startThread(opts) {
+      lastSandbox = opts.sandbox ?? '';
+      if (opts.ephemeral) {
+        solDevInstructions.push(opts.developerInstructions ?? '');
+        return `sol-t-${solDevInstructions.length}`;
+      }
+      return 'astra-t';
+    },
+    async runTurn<T>(opts: any) {
+      if (opts.threadId === 'astra-t') {
+        const plan: AstraTurnOutput = {
+          mode: 'delegate_to_helium',
+          chat_response: 'Delegating.',
+          delegation: {
+            task_title: 'Check follow-up framing',
+            helium_instructions: {
+              objective: 'Edit file',
+              target_files: ['src/x.ts'],
+              invariants_to_preserve: ['Keep behavior'],
+              verification_commands: [],
+            },
+            sol_verification: { effort: 'medium', must_verify: ['Check edge case'], summary_instructions: 'Done' },
+          },
+        };
+        return { turnId: 'a1', rawText: '', parsed: plan as T, durationMs: 5 };
+      }
+      if (!opts.outputSchema) {
+        followupCalls.push({
+          text: opts.text,
+          allowWorkspaceWrite: opts.allowWorkspaceWrite,
+          sandbox: lastSandbox,
+        });
+        return { turnId: 'f1', rawText: 'Plain Q&A answer.', parsed: 'Plain Q&A answer.' as T, durationMs: 5 };
+      }
+      const rej: SolVerdictOutput = {
+        approved: false,
+        max_gravity: 'medium',
+        final_user_response: null,
+        docs_updated: [],
+        optional_low_notes: [],
+        rejection_headline: 'Edge case missed',
+        issues: [
+          {
+            id: 'ISS-1',
+            gravity: 'medium',
+            category: 'task_inconsistency',
+            subcategory: 'logic_bug',
+            file: 'src/x.ts',
+            start_line: 3,
+            end_line: 3,
+            why_it_matters: 'Zero input unhandled.',
+            suggested_fix: 'Handle zero.',
+          },
+        ],
+      };
+      return { turnId: 'r1', rawText: '', parsed: rej as T, durationMs: 5 };
+    },
+    dispose() {},
+  };
+
+  const mockHelium: IHeliumDriver = {
+    async listModels() {
+      return [];
+    },
+    async runHelium() {
+      return { conversationId: 'h1', status: 'SUCCESS', responseText: 'Updated', durationSeconds: 1, stepsSummary: [] };
+    },
+  };
+
+  const orch = new AgentBridgeOrchestrator({
+    codex: mockCodex,
+    helium: mockHelium,
+    telemetry: store,
+    getPrompt: (role) => (role === 'reviewer' ? 'ONE-SHARED-REVIEWER-RULE' : role.toUpperCase()),
+    getConfig: () => ({
+      astraModel: 'gpt-6.3-astra',
+      astraEffort: 'medium',
+      heliumModel: 'gemini-helium-high',
+      solModel: 'gpt-6.2-sol',
+      heliumSkipPermissions: true,
+    }),
+    gitHooks: {
+      captureBaseline: async (cwd) => ({ cwd, isGitRepo: true, hasHeadCommit: true, fileDigests: new Map(), hadDirtyFiles: false }),
+      captureDelta: async () => ({ changedFiles: ['src/x.ts'], statusShort: 'M src/x.ts', diffText: '+code', untrackedSnapshots: [], hadPreExistingDirtyFiles: false }),
+    },
+  });
+
+  try {
+    await orch.handleUserPrompt('Fix edge case', tmpDir);
+    assert.deepEqual(solDevInstructions, ['ONE-SHARED-REVIEWER-RULE']);
+
+    await orch.handleIntervention('sol', 'Why is zero a problem?');
+    assert.equal(followupCalls.length, 1);
+    assert.equal(followupCalls[0].allowWorkspaceWrite, false);
+    assert.match(followupCalls[0].text, /Read-Only Q&A/i);
+    assert.match(followupCalls[0].text, /Do NOT issue a new approval or rejection verdict/i);
+    assert.match(followupCalls[0].text, /do NOT edit any files or documentation/i);
+    assert.equal(orch.getStateSnapshot().phase, 'awaiting_intervention');
+  } finally {
+    orch.dispose();
+    store.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

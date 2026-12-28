@@ -493,6 +493,11 @@ Documentation responsibilities (ONLY when approved=true):
 - When approved=true: write final_user_response directly to the user as the natural final answer to their prompt (as if completing the task seamlessly for them), following Astra's summary_instructions. Do not mention internal JSON schemas.`;
 }
 
+export const REVIEWER_SYSTEM_INSTRUCTIONS = buildReviewerSystemInstructions(
+  'the AgentBridge reviewer'
+);
+
+// Retained strictly so PromptStore can detect untouched legacy reviewer files during migration.
 export const SOL_SYSTEM_INSTRUCTIONS = buildReviewerSystemInstructions('Sol');
 export const SONNET_SYSTEM_INSTRUCTIONS = buildReviewerSystemInstructions(
   'the AgentBridge reviewer (running as Claude Sonnet)'

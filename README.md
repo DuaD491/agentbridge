@@ -184,12 +184,14 @@ Open **Logs & Stats** to inspect aggregate verification and quota telemetry, inc
 
 ### 8. Customize Role Prompts
 
-Open **Prompts** to edit or reset each agent's role instruction file (**Astra**, **Helium**, **Sol**, **Sonnet**, **Neon**) independently. Saved changes apply on the next run (**Astra** picks up edits when a new session starts), while the structured JSON handoff contract is enforced separately. Session-memory details were cropped out of this capture.
+Open **Prompts & Memory** to edit or reset the three prompt files independently: **Astra** (`astra.md`), **Helium** (`helium.md`), and the shared provider-neutral **Reviewer** (`reviewer.md`) used by **Sonnet**, **Neon**, and **Sol** across reviews, revisions, fallback, and read-only follow-ups. Saved changes apply on the next run (**Astra** picks up edits when a new session starts), while the structured JSON handoff contract is enforced separately. On first startup without `reviewer.md`, existing legacy files (`sol.md`, `sonnet.md`, `neon.md`) are preserved untouched: a single distinct customization carries forward automatically, while conflicting customizations default `reviewer.md` to the neutral prompt and surface a one-time notice naming the legacy files.
+
+> **Note:** The screenshot below shows the **previous layout** with separate **Sol**, **Sonnet**, and **Neon** prompt cards before they were consolidated into one shared **Reviewer** prompt. Session-memory details were cropped out of this capture.
 
 <p>
-  <img src="docs/screenshots/13-prompts.png" alt="Prompts tab with role cards and Edit buttons for Astra, Helium, Sol, Sonnet, and Neon." width="460">
+  <img src="docs/screenshots/13-prompts.png" alt="Previous Prompts tab layout with role cards and Edit buttons for Astra, Helium, Sol, Sonnet, and Neon." width="460">
   <br>
-  <em>Edit each agent's role instructions independently.</em>
+  <em>Previous layout showing separate reviewer prompts (now consolidated into Astra, Helium, and Reviewer).</em>
 </p>
 
 ## Testing in an Extension Development Host

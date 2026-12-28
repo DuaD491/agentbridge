@@ -1410,7 +1410,8 @@ export function buildWebviewHtml(webview: vscode.Webview, extensionUri?: vscode.
   <div class="view-pane" id="pane-prompts">
     <strong style="margin-bottom:6px;">Agent System Prompts</strong>
     <div style="font-size:11px;color:var(--muted);margin-bottom:10px;line-height:1.45;">
-      Each agent gets its own prompt file. Edit it and save (Ctrl+S); it applies from the next run.
+      <strong>Astra</strong> and <strong>Helium</strong> each have their own prompt file, and <strong>Reviewer</strong> (<code>reviewer.md</code>) is shared by Sonnet, Neon, and Sol across reviews, revisions, fallback, and read-only follow-ups.
+      Edit a file and save (Ctrl+S); it applies from the next run.
       <strong>Astra</strong> only picks up changes when a new session starts.
       The JSON output format (plan / verdict fields) is enforced separately, so editing the text can't break the handoff.
     </div>

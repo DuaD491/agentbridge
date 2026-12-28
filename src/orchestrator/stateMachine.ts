@@ -186,6 +186,13 @@ export interface GitSnapshotHooks {
 }
 
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
+const REVIEWER_FOLLOWUP_MODE_INSTRUCTIONS = [
+  '[AgentBridge Follow-Up Mode — Read-Only Q&A]',
+  'This turn is a read-only follow-up question about the prior review, NOT a new verification pass.',
+  'Answer the user\'s question directly in clear Markdown.',
+  'Do NOT issue a new approval or rejection verdict, do NOT output a JSON verdict schema, and do NOT edit any files or documentation.',
+].join('\n');
+
 interface RunContext {
   generation: number;
   sessionId: string;
@@ -288,6 +295,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
   private pendingMemoryProposals: PendingMemoryProposal[] = [];
   private lastSolReviewId: string | null = null;
   private lastRoutingDecision: ReviewerRoutingDecision | null = null;
+  private reviewerPromptHashes = new Map<string, string>();
   private abortController: AbortController | null = null;
   private quotaWait: QuotaWaitState | null = null;
   private pendingResume: PendingStageResume | null = null;
@@ -358,6 +366,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
   public dispose(): void {
     this.isDisposed = true;
+    this.reviewerPromptHashes.clear();
     this.clearQuotaWait();
     this.cancelActiveRun(true);
   }
@@ -701,6 +710,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
+    this.reviewerPromptHashes.clear();
     this.emit('clearDiagnostics');
     this.setPhase('idle', '');
     return true;
@@ -791,6 +801,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
+    this.reviewerPromptHashes.clear();
 
     this.persistCurrentSession();
     this.emit('clearDiagnostics');
@@ -813,6 +824,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     this.activeTask = null;
     this.lastSolReviewId = null;
     this.lastRoutingDecision = null;
+    this.reviewerPromptHashes.clear();
     this.timeline = [];
     this.emit('clearDiagnostics');
     this.setPhase('idle', '');
@@ -1012,10 +1024,6 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       return `\n**Review pass:** Skipped (${sourceLabel}) — ${decision.reason}`;
     }
     return `\n**Review pass:** Required (effort: \`${effort}\`) — ${decision.reason}`;
-  }
-
-  private reviewerPromptRole(family: string): AgentPromptRole {
-    return family === 'sonnet' ? 'sonnet' : family === 'neon' ? 'neon' : 'sol';
   }
 
   private buildRecoveredRecap(excludeLastUserMessage: boolean): string | null {
@@ -2537,6 +2545,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     // review never overwrites the previous rejection's reviewer thread ID!
     let candidateSolThreadId: string | null = null;
     let candidateAgyConvId: string | null = null;
+    let successfulPromptHash: string | null = null;
 
     while (true) {
       if (!this.isRunActive(runCtx)) return;
@@ -2584,6 +2593,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       attemptedPools.push(poolId);
       candidateSolThreadId = null;
       candidateAgyConvId = null;
+      const reviewerPrompt = this.getPrompt('reviewer');
+      const reviewerPromptHash = PromptStore.hash(reviewerPrompt);
+
       this.setPhase(
         'sol_reviewing',
         `Verifying with ${candidate.displayLabel} (effort: ${formatReviewerEffortLabel(candidate)})...`
@@ -2591,7 +2603,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
 
       try {
         if (candidate.provider === 'antigravity' && this.helium.runReview) {
-          const fullAgyPrompt = `${this.getPrompt(this.reviewerPromptRole(candidate.family))}\n\n---\n\n${reviewPrompt}`;
+          const fullAgyPrompt = `${reviewerPrompt}\n\n---\n\n${reviewPrompt}`;
           const agyRes = await this.helium.runReview<SolVerdictOutput>({
             prompt: fullAgyPrompt,
             cwd: task.workspacePath,
@@ -2613,7 +2625,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             cwd: task.workspacePath,
             ephemeral: true,
             sandbox: 'workspace-write',
-            developerInstructions: this.getPrompt('sol'),
+            developerInstructions: reviewerPrompt,
           });
           if (!this.isRunActive(runCtx)) return;
           candidateSolThreadId = solThreadId;
@@ -2636,6 +2648,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
         }
 
         this.usageManager?.recordPoolSuccess(poolId);
+        successfulPromptHash = reviewerPromptHash;
         routing = candidate;
         break;
       } catch (err) {
@@ -2688,6 +2701,17 @@ export class AgentBridgeOrchestrator extends EventEmitter {
     task.reviewerDisplayLabel = routing.displayLabel;
     task.solThreadId = routing.provider === 'codex' ? candidateSolThreadId : null;
     task.agyReviewConversationId = routing.provider === 'antigravity' ? candidateAgyConvId : null;
+    if (successfulPromptHash) {
+      if (task.solThreadId) {
+        this.reviewerPromptHashes.set(`codex:${task.solThreadId}`, successfulPromptHash);
+      }
+      if (task.agyReviewConversationId) {
+        this.reviewerPromptHashes.set(
+          `antigravity:${task.agyReviewConversationId}`,
+          successfulPromptHash
+        );
+      }
+    }
     task.lastSolVerdict = verdict;
     this.lastRoutingDecision = routing;
     this.lastSolReviewId = recordedReviewId;
@@ -2833,14 +2857,21 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       task: this.getTaskRecord(task.taskId),
       hasFreshDiff: false,
     });
-    const buildResumedQuestion = () => {
+    const buildResumedQuestion = (updatedPrompt?: string) => {
       const parts: string[] = [];
+      if (updatedPrompt) {
+        parts.push(
+          updatedPrompt,
+          '[Updated Reviewer Instructions — Supersede Earlier Prompt]\nUse the updated Reviewer instructions above instead of any earlier Reviewer prompt from this conversation. The read-only follow-up Q&A mode below still applies to this turn.'
+        );
+      }
+      parts.push(REVIEWER_FOLLOWUP_MODE_INSTRUCTIONS);
       if (followupReferenceContext) parts.push(followupReferenceContext);
       parts.push(`[User Follow-Up Question]\n${question}`);
       return parts.join('\n\n');
     };
     const buildFallbackQuestion = () => {
-      const parts: string[] = [];
+      const parts: string[] = [REVIEWER_FOLLOWUP_MODE_INSTRUCTIONS];
       if (followupReferenceContext) parts.push(followupReferenceContext);
       parts.push(
         `[Follow-up on rejected review for "${task.delegation.task_title}"]\n` +
@@ -2973,11 +3004,21 @@ export class AgentBridgeOrchestrator extends EventEmitter {
       );
 
       try {
+        const currentReviewerPrompt = this.getPrompt('reviewer');
+        const currentPromptHash = PromptStore.hash(currentReviewerPrompt);
         let replyText = '';
         if (chosen.provider === 'antigravity' && this.helium.runReview) {
           const canResume = chosen.isSameReviewer && Boolean(task.agyReviewConversationId);
+          const storedHash =
+            canResume && task.agyReviewConversationId
+              ? this.reviewerPromptHashes.get(`antigravity:${task.agyReviewConversationId}`)
+              : undefined;
+          const promptChanged = !canResume || storedHash !== currentPromptHash;
+          const agyPrompt = canResume
+            ? buildResumedQuestion(promptChanged ? currentReviewerPrompt : undefined)
+            : `${currentReviewerPrompt}\n\n---\n\n${buildFallbackQuestion()}`;
           const agyReply = await this.helium.runReview<string>({
-            prompt: canResume ? buildResumedQuestion() : buildFallbackQuestion(),
+            prompt: agyPrompt,
             cwd: task.workspacePath,
             model: chosen.modelId,
             allowDocEdits: false, // Strictly read-only follow-up!
@@ -2990,10 +3031,22 @@ export class AgentBridgeOrchestrator extends EventEmitter {
           if (!this.isRunActive(runCtx)) return;
           if (chosen.isSameReviewer) {
             task.agyReviewConversationId = agyReply.conversationId;
+            if (agyReply.conversationId) {
+              this.reviewerPromptHashes.set(
+                `antigravity:${agyReply.conversationId}`,
+                currentPromptHash
+              );
+            }
           }
           replyText = agyReply.rawText;
         } else {
-          const canResume = chosen.isSameReviewer && Boolean(task.solThreadId);
+          const hasExistingThread = chosen.isSameReviewer && Boolean(task.solThreadId);
+          const storedHash =
+            hasExistingThread && task.solThreadId
+              ? this.reviewerPromptHashes.get(`codex:${task.solThreadId}`)
+              : undefined;
+          // Codex developerInstructions are fixed per thread, so start a fresh read-only thread if reviewer.md changed.
+          const canResume = hasExistingThread && storedHash === currentPromptHash;
           const solThreadId = canResume
             ? task.solThreadId!
             : await this.codex.startThread({
@@ -3001,7 +3054,7 @@ export class AgentBridgeOrchestrator extends EventEmitter {
                 cwd: task.workspacePath,
                 ephemeral: true,
                 sandbox: 'read-only',
-                developerInstructions: this.getPrompt('sol'),
+                developerInstructions: currentReviewerPrompt,
               });
           if (!this.isRunActive(runCtx)) return;
 
@@ -3018,8 +3071,9 @@ export class AgentBridgeOrchestrator extends EventEmitter {
             signal: runCtx.signal,
           });
           if (!this.isRunActive(runCtx)) return;
-          if (chosen.isSameReviewer && canResume) {
+          if (chosen.isSameReviewer) {
             task.solThreadId = solThreadId;
+            this.reviewerPromptHashes.set(`codex:${solThreadId}`, currentPromptHash);
           }
           replyText = reply.rawText;
         }
