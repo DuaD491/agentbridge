@@ -11,13 +11,38 @@ const readme = fs.readFileSync(readmePath, 'utf8');
 const vscodeignorePath = path.join(root, '.vscodeignore');
 const vscodeignore = fs.readFileSync(vscodeignorePath, 'utf8');
 
-// Exclude the screenshot-based Getting Started Tutorial section from the VSIX
-// README so vsce does not fail on relative docs/screenshots/ image paths that
-// are intentionally omitted from the package via .vscodeignore.
-const stripped = readme.replace(
-  /^## Getting Started Tutorial\r?\n[\s\S]*?(?=^## |$(?![\s\S]))/m,
-  ''
-);
+// Replace the screenshot-based Getting Started Tutorial section in the VSIX
+// README with a compact guide linking to GitHub plus voice and attachment
+// quick-start instructions, so vsce does not fail on docs/screenshots/ paths
+// omitted via .vscodeignore.
+const packagedGuide = `## Illustrated Getting Started Guide
+
+Screenshots are excluded from the VSIX to keep the package lightweight. **[View the illustrated Getting Started Tutorial on GitHub](https://github.com/DuaD491/agentbridge#getting-started-tutorial)** for screenshots of the sidebar, routing, usage monitor, analytics, and prompts views.
+
+### Local Whisper Voice Dictation
+
+- **Setup**: Optional and offline (CPU \`int8\`). Requires **Workspace Trust** and **Python 3** with \`venv\` (\`sudo apt update && sudo apt install -y python3 python3-venv\` on WSL/Linux). First click prompts for confirmation before creating an isolated virtualenv in \`globalStorageUri/voice/\` (\`tiny\` ~530 MB, default \`base\` ~600 MB, \`small\` ~940 MB).
+- **Use**: Click the microphone button beside **Send** (or run **AgentBridge: Toggle Voice Dictation**), speak, then click **Stop** to transcribe. Press \`Escape\` or run **AgentBridge: Cancel Voice Dictation** to cancel. Transcribed text stays editable and is never auto-sent.
+- **Settings**: Configure \`agentbridge.voiceLanguage\` (\`auto\`, \`en\`, \`de\`), \`agentbridge.voiceModel\` (\`tiny\`, \`base\`, \`small\`), \`agentbridge.voiceMaxDurationSeconds\` (\`15\`–\`300\`, default \`180\`), and optional \`agentbridge.voiceSource\`.
+- **Windows / WSL2**: Uses WSLg PulseAudio (\`parec\` / \`pactl\`, preferring \`RDPSource\`). Install \`pulseaudio-utils\` if missing and check Windows microphone privacy permissions (\`wsl --shutdown\` if audio stalls). Linux also supports ALSA (\`arecord\`); native Windows/macOS use \`ffmpeg\`.
+
+### JPEG & PNG Image Attachments
+
+- Focus the **Conversation** composer and press **Ctrl+V** (**Cmd+V** on macOS) to paste clipboard JPEG/JPG or PNG images, or click the **image picker** button beside the microphone and **Send** button to select local \`.jpg\`, \`.jpeg\`, or \`.png\` files.
+- Up to **4 images** per message, **5 MB** each, **12 MB** total, and **4096×4096 px** max. Previews stay removable and are sent only when you press **Send** (\`Ctrl+Enter\` / \`Cmd+Enter\`).
+
+`;
+
+const stripped = readme
+  .replace(
+    /^## Getting Started Tutorial\r?\n[\s\S]*?(?=^## |$(?![\s\S]))/m,
+    packagedGuide
+  )
+  .replace(
+    // Also remove the top overview screenshot (and its immediately following italic caption).
+    /^!\[[^\]]*\]\(docs\/screenshots\/[^)]+\)(?:\r?\n\r?\n\*[^*\r\n]+(?:\*\*[^*]+\*\*[^*\r\n]+)*\*)?\r?\n\r?\n/m,
+    ''
+  );
 
 // Fail loudly if any image reference remains in the packaged README.
 // Match real HTML <img ... src=...> tags so prose mentioning `<img>` is allowed.
