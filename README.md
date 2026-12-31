@@ -1,5 +1,7 @@
 # AgentBridge (Astra • Helium • Sonnet / Neon / Sol)
 
+> **Download v0.6.0:** **[agentbridge-0.6.0.vsix (Direct Download)](https://github.com/DuaD491/agentbridge/releases/download/v0.6.0/agentbridge-0.6.0.vsix)** · **[GitHub Releases](https://github.com/DuaD491/agentbridge/releases)** · [Install from VSIX](https://github.com/DuaD491/agentbridge#1-install-from-a-vsix)
+
 ## Why AgentBridge?
 
 **Get more out of the AI subscriptions you’re already paying for.**
@@ -39,9 +41,11 @@ flowchart TD
 
 ### 1. Install from a VSIX
 
+Download **[`agentbridge-0.6.0.vsix`](https://github.com/DuaD491/agentbridge/releases/download/v0.6.0/agentbridge-0.6.0.vsix)** directly, or browse the **[GitHub Releases](https://github.com/DuaD491/agentbridge/releases)** page.
+
 1. Open the **Extensions** view in VS Code.
 2. Click the **Views and More Actions (`...`)** menu at the top of the Extensions sidebar and select **Install from VSIX...**.
-3. Choose the AgentBridge `.vsix` package (for example `agentbridge-0.6.0.vsix`), or install from a terminal:
+3. Choose the downloaded `agentbridge-0.6.0.vsix` package, or install from a terminal:
 
    ```bash
    code --install-extension agentbridge-0.6.0.vsix
